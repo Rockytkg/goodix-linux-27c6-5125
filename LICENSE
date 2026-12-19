@@ -12,12 +12,12 @@ Per-file licensing is declared by the SPDX-License-Identifier header in each
 source file. Scope and exceptions:
 
   * Project original code (src/, include/ headers, tools/, Makefile,
-    install-goodixgf.sh, uninstall-goodixgf.sh)
+    meson.build, 70-goodix.rules)
         -> GPL-2.0-or-later
   * src/goodixgf.c
         -> LGPL-2.1-or-later (libfprint driver glue, kept compatible with
            the upstream libfprint driver license)
-  * libfprint/ (git submodule, goodix-fp-linux-dev/libfprint)
+  * libfprint/ (vendored source, goodix-fp-linux-dev/libfprint)
         -> third-party code; its license follows its upstream declaration
   * firmware/st411sec_app.bin and the firmware data embedded in
     include/goodix_fw.h
@@ -373,3 +373,5 @@ proprietary programs.  If your program is a subroutine library, you may
 consider it more useful to permit linking proprietary applications with the
 library.  If this is what you want to do, use the GNU Lesser General
 Public License instead of this License.
+
+libfprint source: https://github.com/goodix-fp-linux-dev/libfprint/tree/7ebe0c809b4d1df3400e84299a4ec4acdea84590

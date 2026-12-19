@@ -1,7 +1,7 @@
 /* goodix_imgproc.h - 图像预处理（主机侧比对输入）参数化管线
  *
  * 独立于协议/采集代码的 16bit 帧 -> 8bit 灰度管线，供 libfprint 的
- * SIGFM 匹配与 CLI --capture 共用（两入口输出一致）；各环节可经
+ * SIGFM 匹配使用；各环节可经
  * 环境变量（GOODIX_IMGPROC_*）或 struct gx_imgproc_params 调整，用于真机标定。
  *
  * 管线（每帧调用，全部无 static 缓冲，可重入）：

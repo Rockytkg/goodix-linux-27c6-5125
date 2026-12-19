@@ -324,8 +324,11 @@ int gx_psk_read_from_mcu(struct goodix_dev *d)
 
 static const char *psk_store_path(void)
 {
-    static char path[512];
-    snprintf(path, sizeof(path), "%s/psk.bin", gx_state_dir());
+    static _Thread_local char path[544];
+    const char *dir = gx_state_dir();
+    if (!dir)
+        return NULL;
+    snprintf(path, sizeof(path), "%s/psk.bin", dir);
     return path;
 }
 
@@ -333,19 +336,10 @@ int gx_psk_store_save(const uint8_t *psk, uint32_t len)
 {
     const char *path = psk_store_path();
 
-    gx_state_dir_ensure();
-
-    FILE *f = fopen(path, "wb");
-    if (!f) {
-        LOG("PSK store: cannot open %s", path);
+    if (gx_state_write(path, psk, len)) {
+        LOG("PSK store failed");
         return -1;
     }
-    if (fwrite(psk, 1, len, f) != len) {
-        fclose(f);
-        return -1;
-    }
-    fclose(f);
-    chmod(path, 0600);
     LOG("PSK stored to %s (0600, %u B) - Goodix_Cache.bin equivalent", path, len);
     return 0;
 }
@@ -353,14 +347,14 @@ int gx_psk_store_save(const uint8_t *psk, uint32_t len)
 int gx_psk_store_load(uint8_t *psk, uint32_t *len)
 {
     const char *path = psk_store_path();
-    FILE *f = fopen(path, "rb");
+    FILE *f = path ? fopen(path, "rb") : NULL;
     size_t got;
     if (!f)
         return -1;
     got = fread(psk, 1, *len, f);
     /* 文件比期望长度还多出内容 = 缓存被破坏/篡改：拒绝采用，让调用方
      * 走"读 MCU / 重写"自愈路径。 */
-    if (fgetc(f) != EOF) {
+    if (fgetc(f) != EOF || ferror(f)) {
         LOG("PSK store %s oversized (cap %u), rejected", path, *len);
         fclose(f);
         return -1;

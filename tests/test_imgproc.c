@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later
- * cc -O2 -Iinclude tools/test_imgproc.c src/goodix_imgproc.c -lm -o /tmp/test_imgproc
+ * cc -O2 -Iinclude tests/test_imgproc.c src/goodix_imgproc.c -lm -o /tmp/test_imgproc
  */
 #include <assert.h>
 #include <math.h>

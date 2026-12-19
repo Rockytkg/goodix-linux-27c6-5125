@@ -1,35 +1,43 @@
-# ---- Build artifacts ----
+# Make, Meson and staged installation
+/build/
+/pkg/
+/goodix-cli
+/compile_commands.json
 *.o
 *.a
 *.so
-goodix-cli
-/build/
-build/
+*.so.*
+*.gcda
+*.gcno
 
-# ---- Captured / dumped images (runtime outputs) ----
-image-*.pgm
-imgproc-*.pgm
-
-# ---- Runtime state files (never commit) ----
+# Fingerprint captures, device state and pairing secrets
+*.pgm
 *.dat
 psk.bin
+*.pcap
+*.pcapng
+.env
+.env.*
+!.env.example
 
-# ---- Editor / IDE ----
-.vscode/
-.idea/
+# Diagnostics and temporary files
+*.log
+/core
+/core.[0-9]*
 *.swp
 *.swo
+*~
 .DS_Store
-Thumbs.db
 
-# ---- Logs ----
-*.log
-
-# ---- Local tooling / scratch ----
-.claude/
-.codegraph/
-.ace-tool/
-.playwright-mcp
-.agents
+# Local development tools
+/.cache/
+/.vscode/
+/.idea/
+/.claude/
+/.codex/
+/.agents
+/.codegraph/
+/.ace-tool/
+/.playwright-mcp/
 __pycache__/
 *.pyc

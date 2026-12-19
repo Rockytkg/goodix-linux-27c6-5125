@@ -596,7 +596,17 @@ static int ridge_to8bit(const struct goodix_dev *d,
 
 /* ---- 逐级调试 dump（GOODIX_DUMP_IMGPROC=1）----
  * 序号用 static 计数器：仅调试路径使用，非线程安全可接受。 */
-static uint32_t imgproc_seq;
+static _Atomic uint32_t next_dump_seq;
+static _Thread_local uint32_t imgproc_seq;
+static _Thread_local int dump_pending;
+
+static void begin_dump(void)
+{
+    if (!dump_pending) {
+        imgproc_seq = next_dump_seq++;
+        dump_pending = 1;
+    }
+}
 
 static void dump_pgm_u8(const char *stage, uint32_t seq,
                         uint32_t w, uint32_t h, const uint8_t *px)
@@ -604,9 +614,12 @@ static void dump_pgm_u8(const char *stage, uint32_t seq,
     char path[512];
     FILE *f;
 
-    gx_state_dir_ensure();
-    snprintf(path, sizeof(path), "%s/imgproc-%06u-%s.pgm",
+    if (gx_state_dir_ensure())
+        return;
+    int written = snprintf(path, sizeof(path), "%s/imgproc-%06u-%s.pgm",
              gx_state_dir(), seq, stage);
+    if (written < 0 || (size_t)written >= sizeof(path))
+        return;
     f = fopen(path, "wb");
     if (!f)
         return;
@@ -647,9 +660,12 @@ static void dump_pgm16raw(const char *stage, uint32_t seq,
     char path[512];
     FILE *f;
 
-    gx_state_dir_ensure();
-    snprintf(path, sizeof(path), "%s/imgproc-%06u-%s.pgm",
+    if (gx_state_dir_ensure())
+        return;
+    int written = snprintf(path, sizeof(path), "%s/imgproc-%06u-%s.pgm",
              gx_state_dir(), seq, stage);
+    if (written < 0 || (size_t)written >= sizeof(path))
+        return;
     f = fopen(path, "wb");
     if (!f)
         return;
@@ -667,6 +683,7 @@ void gx_imgproc_dump16(const struct goodix_dev *d, const char *stage,
 {
     if (!d || !img16 || !getenv("GOODIX_DUMP_IMGPROC"))
         return;
+    begin_dump();
     dump_pgm16raw(stage, imgproc_seq, d->img_w, d->img_h, img16);
     LOG("imgproc: dumped %s (seq %u)", stage, imgproc_seq);
 }
@@ -698,6 +715,8 @@ int gx_imgproc_to8bit(const struct goodix_dev *d,
     /* 标定：16bit 原帧 + 两种基线原样落盘，离线可复现任意管线 */
     if (do_dump) {
         struct gx_imgproc_signal sig;
+        begin_dump();
+        dump_pending = 0;
         dump_pgm16raw("raw16", imgproc_seq, w, h, img16);
         if (d->img_base_valid)
             dump_pgm16raw("base16", imgproc_seq, w, h, d->img_base);
@@ -712,7 +731,6 @@ int gx_imgproc_to8bit(const struct goodix_dev *d,
     if (p->mode == GX_IMGPROC_MODE_RIDGE && ridge_to8bit(d, p, img16, out8) == 0) {
         if (do_dump)
             dump_pgm_u8("ridge8", imgproc_seq, w, h, out8);
-        imgproc_seq++;
         return 0;
     }
 
@@ -747,7 +765,6 @@ int gx_imgproc_to8bit(const struct goodix_dev *d,
             dump_pgm_u8("enh8", imgproc_seq, w, h, out8);
     }
 
-    imgproc_seq++;
     return 0;
 }
 

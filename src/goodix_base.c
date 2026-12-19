@@ -20,11 +20,15 @@
  * imagebase(10240B) 是同一流程采的无手指图像基线，加载后作为主机侧
  * 手指判别（FDT 判别）的比较基准，本驱动如实持久化。
  */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <errno.h>
 #include <unistd.h>
+#include <fcntl.h>
 #include <sys/types.h>
 #include <sys/stat.h>
 #include "goodix.h"
@@ -35,44 +39,69 @@
 #define BASE_TAIL_LEN  (BASE_FDT_LEN + BASE_NAV_LEN + BASE_IMG_LEN + 4)
 
 /* CRC-32/MPEG-2（poly 0x04C11DB7，初值 0xFFFFFFFF，无最终异或）的查表
- * 实现见 goodix_crc.c，与图像线 CRC / 固件 CRC 共用。 */
+ * 实现见 goodix_payload.c，与图像线 CRC / 固件 CRC 共用。 */
 
 const char *gx_state_dir(void)
 {
-    static char dir[512];
+    static _Thread_local char dir[512];
     const char *home;
     if (geteuid() == 0)
         return "/var/lib/fprint/goodix";
     home = getenv("HOME");
-    if (!home || !*home)
-        home = "/tmp";
-    snprintf(dir, sizeof(dir), "%s/.config/goodix", home);
-    return dir;
+    if (!home || *home != '/')
+        return NULL;
+    int n = snprintf(dir, sizeof(dir), "%s/.config/goodix", home);
+    return n >= 0 && (size_t)n < sizeof(dir) ? dir : NULL;
 }
 
 int gx_state_dir_ensure(void)
 {
-    const char *d;
-    if (geteuid() == 0) {
-        mkdir("/var/lib/fprint", 0755);
-    } else {
-        const char *home = getenv("HOME") ? getenv("HOME") : "/tmp";
-        char parent[512];
-        snprintf(parent, sizeof(parent), "%s/.config", home);
-        mkdir(parent, 0700);
+    const char *dir = gx_state_dir();
+    char parent[512];
+    if (!dir)
+        return -1;
+    strcpy(parent, dir);
+    *strrchr(parent, '/') = 0;
+    if (mkdir(parent, geteuid() ? 0700 : 0755) && errno != EEXIST)
+        return -1;
+    if (mkdir(dir, 0700) && errno != EEXIST)
+        return -1;
+    int fd = open(dir, O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0)
+        return -1;
+    struct stat st;
+    int ok = !fstat(fd, &st) && st.st_uid == geteuid() &&
+             ((st.st_mode & 0777) == 0700 || !fchmod(fd, 0700));
+    close(fd);
+    return ok ? 0 : -1;
+}
+
+int gx_state_write(const char *path, const void *data, size_t len)
+{
+    char tmp[560];
+    if (!path || !data || !len || gx_state_dir_ensure())
+        return -1;
+    int n = snprintf(tmp, sizeof(tmp), "%s.XXXXXX", path);
+    if (n < 0 || (size_t)n >= sizeof(tmp))
+        return -1;
+    int fd = mkostemp(tmp, O_CLOEXEC);
+    if (fd < 0)
+        return -1;
+    int ok = write(fd, data, len) == (ssize_t)len && !fsync(fd);
+    if (close(fd) || !ok || rename(tmp, path)) {
+        unlink(tmp);
+        return -1;
     }
-    d = gx_state_dir();
-    if (mkdir(d, 0700) == 0 || errno == EEXIST) {
-        chmod(d, 0700);
-        return 0;
-    }
-    return -1;
+    return 0;
 }
 
 static const char *base_store_path(void)
 {
-    static char path[512];
-    snprintf(path, sizeof(path), "%s/goodix.dat", gx_state_dir());
+    static _Thread_local char path[544];
+    const char *dir = gx_state_dir();
+    if (!dir)
+        return NULL;
+    snprintf(path, sizeof(path), "%s/goodix.dat", dir);
     return path;
 }
 
@@ -144,15 +173,16 @@ int gx_base_load(struct goodix_dev *d)
     FILE *f;
     size_t got;
 
-    if (!d->otp_len)
+    if (!d->otp_len || d->otp_len > sizeof(d->otp))
         return -1;
     want = d->otp_len + BASE_TAIL_LEN;
-    f = fopen(path, "rb");
+    f = path ? fopen(path, "rb") : NULL;
     if (!f)
         return -1;                        /* 无基线文件：走采样 */
     got = fread(buf, 1, sizeof(buf), f);
+    int extra = fgetc(f) != EOF || ferror(f);
     fclose(f);
-    if (got != want) {
+    if (extra || got != want) {
         LOG("base file %s size mismatch (%u, want %u), ignored",
             path, (unsigned)got, (unsigned)want);
         return -2;
@@ -214,9 +244,8 @@ int gx_base_save(struct goodix_dev *d)
     uint8_t buf[256 + BASE_TAIL_LEN];
     const char *path = base_store_path();
     size_t total;
-    FILE *f;
 
-    if (!d->otp_len)
+    if (!d->otp_len || d->otp_len > sizeof(d->otp))
         return -1;                        /* 没有 OTP 不建档 */
     total = d->otp_len + BASE_TAIL_LEN;
     memset(buf, 0, sizeof(buf));
@@ -233,19 +262,10 @@ int gx_base_save(struct goodix_dev *d)
     buf[total - 2] = (uint8_t)(crc >> 16);
     buf[total - 1] = (uint8_t)(crc >> 24);
 
-    gx_state_dir_ensure();
-
-    f = fopen(path, "wb");
-    if (!f) {
-        LOG("base store: cannot open %s", path);
-        return -2;
-    }
-    if (fwrite(buf, 1, total, f) != total) {
-        fclose(f);
+    if (gx_state_write(path, buf, total)) {
+        LOG("base store failed");
         return -3;
     }
-    fclose(f);
-    chmod(path, 0600);
     d->base_dirty = false;
     LOG("FDT base stored to %s (%u B) - goodix.dat equivalent",
         path, (unsigned)total);

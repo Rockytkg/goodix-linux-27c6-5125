@@ -1,5 +1,4 @@
-# Normalize line endings: LF for all text files (helps cross-platform builds,
-# and the install script already converts CRLF -> LF on the target host).
+# Normalize line endings: LF for text files.
 * text=auto
 
 *.c     text eol=lf
@@ -7,7 +6,6 @@
 *.cpp   text eol=lf
 *.hpp   text eol=lf
 *.md    text eol=lf
-*.sh    text eol=lf
 *.py    text eol=lf
 *.rules text eol=lf
 Makefile   text eol=lf

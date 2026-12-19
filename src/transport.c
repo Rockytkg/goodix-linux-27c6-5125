@@ -150,9 +150,7 @@ int gx_transport_open(struct goodix_dev *d)
         if (libusb_get_device_descriptor(list[i], &dd))
             continue;
         if (dd.idVendor == GOODIX_VID &&
-            (dd.idProduct == d->pid ||
-             (!d->pid && (dd.idProduct == GOODIX_PID_5125 ||
-                          dd.idProduct == GOODIX_PID_5135)))) {
+            dd.idProduct == GOODIX_PID_5125) {
             if (libusb_open(list[i], (libusb_device_handle **)&d->usb_devh) == 0) {
                 libusb_device_handle *h = (libusb_device_handle *)d->usb_devh;
                 d->pid = dd.idProduct;

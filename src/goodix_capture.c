@@ -1,46 +1,12 @@
-/* goodix_capture.c - 图像采集（POV 唤醒路径 + 手指判别图像路径 + 基线采样）。
- * SPDX-License-Identifier: GPL-2.0-or-later
- *
- * 架构说明（对照参考实现行为 + ST411SEC 固件交互确认）：
- *   - 本机 chipid 0x2504 -> sensor type 12 (ChicagoH)，SetMode 是真实
- *     命令（早期"ST32 ops 全 dummy"的结论只适用于 ST32/MilanG 分支）。
- *   - 采集触发：发送 FDT-down 设置命令
- *     (3,1,1) "Fdt down" -> 发 cmd0=3 cmd1=1 (0x32)，
- *     恒 a3=1：data=[8,1,fdt_down_base(12B),ts16] 共 16 字节。
- *     （a3=0 的 4 字节形态 [8,0,tbl0,tbl1] 只在基线采样失败、
- *     无任何基线时由基线存在性检查兜底使用。）
- *   - 基线来源：init 期基线采样发
- *     FDT-manual (cmd0=3 cmd1=3 = 0x36, data=[9,1,12B 表])，MCU 现场
- *     采样无手指基线并推 cmd0=3 IrqStatus=0x100 帧，host 学为 down 表
- *     （down 表：((raw>>1)<<8)|0x80）。之后手指触碰时 MCU 先推
- *     cmd0=3 FDT 事件帧（IrqStatus=2 finger-down，顺带学 up 表），
- *     再推 cmd0=2 的图像帧。
- *   - POV 路径：MCU state bit0(isPOVImageValid)=1 时发 0xD2 {0,0}
- *     （POV 唤醒命令）取省电唤醒时缓存的图像。
- *   - 通道（USB 数据帧 state>=16）：TLS 激活后 A0 明文帧照常直接
- *     分流，B0 帧进 mbedtls 解密后再分流同一 payload 格式——两边都
- *     可能出现 FDT/图像帧，必须混合接收。
- *
- * 设备数据 payload（== USB 帧去掉 4 字节头）：
- *   payload[0]   = cmd 字节 (cmd0<<4|cmd1<<1|more)
- *   payload[1:2] = 数据长度 v19 (LE), 数据从 [3] 起
- *   payload[3..] = data[0..] : data[0]=0xAA(POV)/非0xAA(图像)
- *                  图像像素 = data[5 ..], 长度 v19-6 (== img_size)
- *   末字节       = 校验和 (0x88 => 跳过校验, 否则累加和==0xAA)
- *
- * 判定图像帧只查 cmd0==2 (设备数据)，不查 cmd1/more。
- */
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* FDT-manual 采样无指基线，FDT-down 启用触碰检测。
+ * TLS 激活后仍可能交替收到明文和加密的触碰事件及图像。 */
+#include <time.h>
 #include <string.h>
 #include <stdlib.h>
 #include <unistd.h>
 #include <sys/time.h>
 #include "goodix.h"
-#include "goodix_capture_frame.h"
-
-/* ---- 线上图像 CRC-32（图像数据 CRC-32 计算）----
- * 与 goodix.dat 同一个 CRC-32/MPEG-2（poly 0x04C11DB7，初值 FFFFFFFF，
- * 无最终异或），查表实现见 goodix_crc.c。图像数据末尾 4 字节是 CRC，
- * 存储序是每 16 位半字大端、半字间小端：crc = b1|b0<<8 | b3<<16|b2<<24。 */
 
 /* ---------------- 主机侧手指判别 ----------------
  * 新帧与无手指基线图像（d->img_base，全局基线图）做 8x8 分块
@@ -247,7 +213,7 @@ static void handle_fdt_frame(struct goodix_dev *d, const uint8_t *p,
      * fpi_image_device_image_captured 的 state==CAPTURE 断言失败（卡死）。
      * 基线不从 reverse 帧学习（上面只在 2/0x200 学 up/down 表）。 */
     if (d->event_cb) {
-        if (touch_irq(irq))
+        if (gx_touch_irq(irq))
             d->event_cb(d, GX_EV_FINGER_DOWN, d->event_cb_user);
         else if (irq == 0x200)
             d->event_cb(d, GX_EV_FINGER_UP, d->event_cb_user);
@@ -394,7 +360,7 @@ static int dispatch_payload(struct goodix_dev *d, const uint8_t *pl,
              * 反向极性上报，同样请求取图（坏帧由下游 gx_fdt_check_finger
              * + 拒绝重布防循环筛除）。修复 enroll 偶发卡死：finger-detect
              * 上报 0x80 被忽略 -> 不取图 -> "no image frame received"。 */
-            if (touch_irq(irq) &&
+            if (gx_touch_irq(irq) &&
                 img_req && !*img_req) {
                 uint8_t im[2] = { 1, 0 };
                 *img_req = irq;
@@ -405,7 +371,7 @@ static int dispatch_payload(struct goodix_dev *d, const uint8_t *pl,
             return 0;
         }
     }
-    if (parse_image_payload(pl, plen, img, GF_IMG_MAX, size) == 0)
+    if (gx_parse_image_payload(pl, plen, img, GF_IMG_MAX, size) == 0)
         return 1;
     /* 其它帧（命令/ACK）忽略 */
     return 0;
@@ -420,7 +386,10 @@ static int wait_image(struct goodix_dev *d, uint8_t *img, uint16_t *size,
                       int timeout_ms, int cancellable, int *trigger)
 {
     uint8_t *pl = d->rx_scratch;    /* 设备级 payload 工作区 */
-    int deadline = timeout_ms > 0 ? timeout_ms : 10000;
+    struct timespec start, now;
+    if (clock_gettime(CLOCK_MONOTONIC, &start))
+        return -2;
+    int budget = timeout_ms > 0 ? timeout_ms : 10000;
     int tls = d->tls_inited && d->tls;
     int img_req = 0;
 
@@ -428,15 +397,18 @@ static int wait_image(struct goodix_dev *d, uint8_t *img, uint16_t *size,
     if (tls)
         gx_tls_capture_mode(d, 1);
     int result = -2;
-    while (deadline > 0) {
+    while (!clock_gettime(CLOCK_MONOTONIC, &now)) {
+        int64_t remaining = budget - (now.tv_sec - start.tv_sec) * 1000LL
+                            - (now.tv_nsec - start.tv_nsec) / 1000000;
+        if (remaining <= 0)
+            break;
         if (cancellable && d->capture_stop) {
             result = -4;
             break;
         }
         uint16_t plen = sizeof(d->rx_scratch);
-        int r = next_payload(d, pl, &plen, sizeof(d->rx_scratch), 200);
+        int r = next_payload(d, pl, &plen, sizeof(d->rx_scratch), remaining < 200 ? (int)remaining : 200);
         if (r == 0) {
-            deadline -= 200;
             continue;
         }
         if (r > 0)
@@ -717,7 +689,8 @@ int gx_capture(struct goodix_dev *d, uint8_t *img, uint16_t *size)
     int r;
     int pov_valid = 0;
 
-    d->capture_stop = 0;            /* 每次采集开始清除取消标志 */
+    if (d->capture_stop)
+        return -4;
 
     /* step 1: 获取 MCU 状态（取图前置检查）。
      * state[1] bit0 = isPOVImageValid（POV 条件）,
@@ -803,7 +776,7 @@ int gx_capture(struct goodix_dev *d, uint8_t *img, uint16_t *size)
                 r = -2;
                 break;
             }
-            if (needs_resample(trigger, v, &reverse_voids)) {
+            if (gx_needs_resample(trigger, v, &reverse_voids)) {
                 /* #5: 连续反向空帧，只重采检测表。有效取图后再保存。 */
                 if (d->capture_stop)
                     return -4;

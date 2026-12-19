@@ -9,7 +9,7 @@
  *   - mbedtls PSK TLS 服务器通道
  *   - 图像采集
  *
- * 设备：27c6:5125 / 27c6:5135，GF5116M (Milan)，CDC ACM 批量传输。
+ * 设备：27c6:5125，GF5116M (Milan)，CDC ACM 批量传输。
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 #ifndef GOODIX_H
@@ -30,16 +30,13 @@ extern int gx_debug;  /* USB 十六进制转储开关（GOODIX_DEBUG=1） */
 
 #define GOODIX_VID         0x27c6
 #define GOODIX_PID_5125    0x5125
-#define GOODIX_PID_5135    0x5135
 
 /* 端点由 27c6:5125 的配置描述符验证（pkt9）：USB CDC-ACM，2 个接口：
  *   iface 0（CDC comm）：EP 0x82 INT-IN(8B)   -- 通知
  *   iface 1（CDC data）：EP 0x01 BULK-OUT(64B)
  *                       EP 0x81 BULK-IN(64B) -- 数据通道
  * 使用 iface 1 上的批量端点 0x01/0x81。 */
-#define GOODIX_EP_OUT      0x01    /* bulk OUT 64B, interface 1 */
 #define MAX_FRAME        20480   /* TLS 记录（16K）/ 图像帧（19K） */
-#define GOODIX_EP_IN       0x81    /* bulk IN 64B, interface 1 */
 #define GOODIX_IFACE_DATA  1
 
 /* ---- 帧类型 ---- */
@@ -48,9 +45,6 @@ extern int gx_debug;  /* USB 十六进制转储开关（GOODIX_DEBUG=1） */
 #define GF_NO_CHECK     0x88    /* 帧尾值：跳过校验和 */
 
 /* ---- 帧偏移 ---- */
-#define GF_HDR_TYPE     0
-#define GF_HDR_LEN      1       /* 2 字节小端负载长度 */
-#define GF_HDR_CKS      3       /* b0+b1+b2 */
 #define GF_CMD_BYTE     4       /* (cmd0<<4)|(cmd1<<1) */
 #define GF_DATA_LEN     5       /* 2 字节小端：数据长度 + 1 */
 #define GF_DATA         7
@@ -102,9 +96,6 @@ enum {
  *   type 12 ChicagoHS(0x2503/0x2504): 80x64,   frame 10240
  *   type 14 ChicagoT (0x2505-0x2508/0x2510): 36x160, frame 11520
  * 目标设备（27c6:5125 GF5116M）为 MilanG。 */
-#define GF_IMG_W    176     /* MilanG 默认值 */
-#define GF_IMG_H    54
-#define GF_IMG_SIZE (GF_IMG_W * GF_IMG_H * 2)   /* 19008 */
 #define GF_IMG_MAX  29568   /* 最大帧（MilanL 112x132x2） */
 
 /* 生产数据类型 */
@@ -144,7 +135,7 @@ struct goodix_dev {
     /* 采集 */
     uint8_t image[GF_IMG_MAX];
     bool have_image;
-    volatile int capture_stop;      /* gx_capture_cancel 置位，采集循环检查 */
+    _Atomic int capture_stop;      /* gx_capture_cancel 置位，采集循环检查 */
     /* 可选采集事件回调（libfprint 对接用）：FDT down/up 推送帧到达时
      * 在采集上下文同步触发。见 gx_capture_set_event_cb。 */
     void (*event_cb)(struct goodix_dev *d, int event, void *user);
@@ -201,7 +192,7 @@ int gx_usb_write(struct goodix_dev *d, const uint8_t *b, size_t n);
 int gx_usb_read(struct goodix_dev *d, uint8_t *b, size_t cap, int tmo);
 int gx_usb_reset(struct goodix_dev *d);
 
-/* ---- 共享 CRC-32/MPEG-2（goodix_crc.c）----
+/* ---- 共享 CRC-32/MPEG-2（goodix_payload.c）----
  * poly 0x04C11DB7，初值/续值 crc（通常 0xFFFFFFFFu），MSB-first，无最终
  * 异或。图像线 CRC、goodix.dat 基线 CRC、固件 CRC 三者共用。 */
 uint32_t gx_crc32_mpeg2(const uint8_t *data, size_t len, uint32_t crc);
@@ -212,6 +203,12 @@ static inline int gx_stop_requested(struct goodix_dev *d)
 {
     return d->capture_stop;
 }
+
+int gx_parse_image_payload(const uint8_t *p, uint16_t plen,
+                               uint8_t *img, uint16_t cap, uint16_t *size);
+bool gx_touch_irq(int irq);
+bool gx_reverse_irq(int irq);
+bool gx_needs_resample(int irq, int verdict, int *streak);
 
 /* ---- 帧层 (goodix_frame.c) ---- */
 int  gx_send_cmd_frame(struct goodix_dev *d, uint8_t cmd,
@@ -324,11 +321,11 @@ int gx_otp_patch_config(struct goodix_dev *d, uint8_t *cfg, uint8_t *delta_out);
 /* 状态目录（psk.bin / goodix.dat 的存放处）：
  *   euid==0 -> /var/lib/fprint/goodix
  *     （fprintd 的 systemd 沙箱 ProtectHome=true 会屏蔽 /root 与 /home，
- *      而 /var/lib/fprint 是 fprintd 自身的可写数据目录；
- *      CLI sudo 与 fprintd 因此共享同一份 PSK/基线）
+ *      而 /var/lib/fprint 是 fprintd 自身的可写数据目录）
  *   其它    -> $HOME/.config/goodix */
 const char *gx_state_dir(void);
 int  gx_state_dir_ensure(void);
+int gx_state_write(const char *path, const void *data, size_t len);
 int  gx_base_load(struct goodix_dev *d);
 int  gx_base_save(struct goodix_dev *d);
 /* 原始 12B 基线合法性检查 */

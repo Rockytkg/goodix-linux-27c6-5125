@@ -1,4 +1,4 @@
-/* goodixgf.c - Goodix 27c6:5125 / 27c6:5135 的 libfprint 驱动
+/* goodixgf.c - Goodix 27c6:5125 的 libfprint 驱动
  *
  * 基于 FpImageDevice 的驱动，面向 Goodix 指纹模块（荣耀/华为笔记本，
  * GF_ST411SEC_APP 固件家族）。完整的线上协议（初始化、PSK 配发、白盒
@@ -32,7 +32,8 @@
 
 #include "drivers_api.h"
 
-#include "core/goodix.h"
+#include "goodix.h"
+#include "fpi-context.h"
 
 /* 协议核心支持其他传感器几何参数，但本 libfprint 图像配置仅为 80x64
  * ChicagoHS 校准与测试。 */
@@ -78,6 +79,7 @@ struct _FpiDeviceGoodixGF
 
   struct goodix_dev *gx;          /* 核心设备状态（工作线程持有） */
   GThread          *worker;       /* 阻塞式核心工作线程 */
+  guint64           generation;
   gint              worker_stop;  /* 跨线程原子访问 */
 
   /* enroll 多样性控制：字段在 main context（gf_activate）初始化，
@@ -113,7 +115,6 @@ gf_threshold (const char *name, double fallback)
 
 static const FpIdEntry id_table[] = {
   { .vid = 0x27c6, .pid = 0x5125 },
-  { .vid = 0x27c6, .pid = 0x5135 },
   { .vid = 0,      .pid = 0      },
 };
 
@@ -150,6 +151,8 @@ gf_enroll_frame_dup (const uint8_t *new8,
 typedef struct
 {
   FpiDeviceGoodixGF *self;
+  guint64            generation;
+  GSourceFunc        deliver;
   FpImage           *image;          /* 用于 image_captured */
   GError            *error;          /* 用于 open/session 错误 */
   gboolean           present;        /* 用于手指状态 */
@@ -157,12 +160,32 @@ typedef struct
 } GfMainMsg;
 
 static void
-gf_msg_free (GfMainMsg *msg)
+gf_msg_free (gpointer data)
 {
+  GfMainMsg *msg = data;
   g_clear_object (&msg->self);
   g_clear_object (&msg->image);
   g_clear_error (&msg->error);
   g_free (msg);
+}
+
+static gboolean
+gf_msg_dispatch (gpointer data)
+{
+  GfMainMsg *msg = data;
+  if (msg->generation == msg->self->generation &&
+      !g_atomic_int_get (&msg->self->worker_stop))
+    msg->deliver (msg);
+  return G_SOURCE_REMOVE;
+}
+
+static void
+gf_queue (GfMainMsg *msg, GSourceFunc deliver)
+{
+  /* Only changed by the owner before spawning a worker, after joining its predecessor. */
+  msg->generation = msg->self->generation;
+  msg->deliver = deliver;
+  g_idle_add_full (G_PRIORITY_DEFAULT_IDLE, gf_msg_dispatch, msg, gf_msg_free);
 }
 
 static gboolean
@@ -172,7 +195,6 @@ gf_on_finger_status (gpointer user_data)
   fpi_image_device_report_finger_status (
       FP_IMAGE_DEVICE (msg->self),
       msg->present ? FP_FINGER_STATUS_PRESENT : FP_FINGER_STATUS_NONE);
-  gf_msg_free (msg);
   return G_SOURCE_REMOVE;
 }
 
@@ -187,9 +209,10 @@ gf_on_image_captured (gpointer user_data)
   if (msg->enroll_stages > 0)
     fpi_device_set_nr_enroll_stages (FP_DEVICE (msg->self),
                                      msg->enroll_stages);
+  if (msg->generation != msg->self->generation || g_atomic_int_get (&msg->self->worker_stop))
+    return G_SOURCE_REMOVE;
   fpi_image_device_image_captured (FP_IMAGE_DEVICE (msg->self),
                                    g_steal_pointer (&msg->image));
-  gf_msg_free (msg);
   return G_SOURCE_REMOVE;
 }
 
@@ -199,7 +222,6 @@ gf_on_open_complete (gpointer user_data)
   GfMainMsg *msg = user_data;
   fpi_image_device_open_complete (FP_IMAGE_DEVICE (msg->self),
                                   g_steal_pointer (&msg->error));
-  gf_msg_free (msg);
   return G_SOURCE_REMOVE;
 }
 
@@ -209,7 +231,6 @@ gf_on_retry_scan (gpointer user_data)
   GfMainMsg *msg = user_data;
   fpi_image_device_retry_scan (FP_IMAGE_DEVICE (msg->self),
                                FP_DEVICE_RETRY_GENERAL);
-  gf_msg_free (msg);
   return G_SOURCE_REMOVE;
 }
 
@@ -223,7 +244,7 @@ gf_post (FpiDeviceGoodixGF *self, GSourceFunc func,
   msg->image = image;
   msg->error = error;
   msg->present = present;
-  g_idle_add (func, msg);
+  gf_queue (msg, func);
 }
 
 /* 交付一个收尾帧并在主上下文下调基类 nr_enroll_stages 到 target_stages。
@@ -238,7 +259,7 @@ gf_post_enroll_close (FpiDeviceGoodixGF *self, FpImage *image, gint target_stage
   msg->self = g_object_ref (self);
   msg->image = image;
   msg->enroll_stages = target_stages;
-  g_idle_add (gf_on_image_captured, msg);
+  gf_queue (msg, gf_on_image_captured);
 }
 
 /* ------------------------------------------------------------------ */
@@ -458,13 +479,14 @@ gf_img_open (FpImageDevice *dev)
 {
   FpiDeviceGoodixGF *self = FPI_DEVICE_GOODIXGF (dev);
 
+  self->generation++;
   g_atomic_int_set (&self->worker_stop, FALSE);
   /* 核心设备状态在主线程预先分配并挂到 self->gx：open 进行中 close 也能
    * 通过 gx_capture_cancel 中断长初始化（evk 唤醒重试/重枚举轮询会检查
    * capture_stop 快速退出），close 线程 join 不会等上十几秒。 */
   self->gx = g_malloc0 (sizeof (*self->gx));
   self->gx->vid = GOODIX_VID;
-  self->gx->pid = 0;                /* 0x5125/0x5135 任一（传输层扫描） */
+  self->gx->pid = GOODIX_PID_5125;
   self->worker = g_thread_new ("goodixgf-open", gf_open_worker, self);
 }
 
@@ -519,6 +541,9 @@ gf_activate (FpImageDevice *dev)
    * 每次会话开始复位到上限，保证动态采样有完整的收敛空间。gf_activate
    * 运行于主上下文，此处调用 setter 安全。 */
   fpi_device_set_nr_enroll_stages (FP_DEVICE (dev), GF_ENROLL_MAX_STAGES);
+  /* Reset only before starting the worker so a pending cancel survives frame boundaries. */
+  self->gx->capture_stop = 0;
+  self->generation++;
   g_atomic_int_set (&self->worker_stop, FALSE);
   self->worker = g_thread_new ("goodixgf-capture", gf_capture_worker, self);
   fpi_image_device_activate_complete (dev, NULL);
@@ -553,7 +578,7 @@ fpi_device_goodixgf_class_init (FpiDeviceGoodixGFClass *klass)
   FpImageDeviceClass *img_class = FP_IMAGE_DEVICE_CLASS (klass);
 
   dev_class->id = FP_COMPONENT;
-  dev_class->full_name = "Goodix fingerprint (27c6:5125/5135)";
+  dev_class->full_name = "Goodix fingerprint (27c6:5125)";
   dev_class->type = FP_DEVICE_TYPE_USB;
   dev_class->id_table = id_table;
   dev_class->scan_type = FP_SCAN_TYPE_PRESS;
@@ -572,4 +597,13 @@ fpi_device_goodixgf_class_init (FpiDeviceGoodixGFClass *klass)
   img_class->algorithm = FPI_DEVICE_ALGO_SIGFM;
   img_class->img_width = GOODIXGF_IMG_W;
   img_class->img_height = GOODIXGF_IMG_H;
+}
+
+GArray *
+fpi_get_driver_types (void)
+{
+  GArray *types = g_array_new (TRUE, FALSE, sizeof (GType));
+  GType type = fpi_device_goodixgf_get_type ();
+  g_array_append_val (types, type);
+  return types;
 }

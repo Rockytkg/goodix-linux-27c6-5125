@@ -328,8 +328,7 @@ static int init_mcu(struct goodix_dev *d)
      * 才可能成功。用 MCU 哈希（0xBB020003）验证本地缓存：
      *   - 一致（0）     -> 直接用；
      *   - 不一致（-6）  -> 缓存过期，丢弃后走"读 MCU / 重写"路径；
-     *     典型场景：CLI（~/.config/goodix）与 fprintd（/var/lib/fprint/
-     *     goodix）分属不同状态目录却共享同一 MCU，后写者覆盖 MCU 的 PSK
+     *     典型场景：多个系统共享同一 MCU，后写者覆盖 MCU 的 PSK
      *     使先写者缓存失效；或 WB 密钥更新后 MCU 仍持旧 blob。若信任过期
      *     缓存，握手必然 bad_record_mac（MBEDTLS_ERR_SSL_INVALID_MAC），
      *     MCU 进入锁定态，表现为后续 evk 全部超时且无法自愈。

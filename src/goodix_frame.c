@@ -1,33 +1,6 @@
-/* goodix_frame.c - 帧层（明文命令帧 / TLS 帧 / 响应帧的封装与解析）
- * SPDX-License-Identifier: GPL-2.0-or-later
- *
- * == 明文命令帧 ==
- *   [0]    = 0xA0（类型；低半字节保留上一次的值，首次为 0）
- *   [1:2]  = 载荷长度 LE = datalen + 4
- *            （载荷 = cmd[1] + len[2] + data[datalen] + cks[1]）
- *   [3]    = 帧头校验和：(b0 + b1 + b2) & 0xFF
- *   [4]    = 命令字节：(cmd0<<4)|(cmd1<<1)  [仅不等待 ACK 时 |1]
- *   [5:6]  = datalen + 1 (LE)
- *   [7..]  = 数据
- *   [末]   = 数据校验和：0xAA - (sum(data) + (dlen+1) + ((dlen+1)>>8) + cmd)
- *   总长   = datalen + 8
- *
- * == TLS 帧（类型 0xB）==
- *   [0]    = 0xB0
- *   [1:2]  = TLS 记录长度 (LE)   <- 载荷 = 原始 TLS 记录
- *   [3]    = 帧头校验和
- *   [4..]  = TLS 记录（帧级无末尾校验和：载荷直接交给 TLS 层）
- *
- * == 响应帧 ==
- *   [0]    = 0xA0|0xB0|0xC0（类型，高半字节 0xA/0xB/0xC）
- *   [1:2]  = 载荷长度 LE；总长 = 载荷 + 4
- *   [3]    = 帧头校验和
- *   [4]    = 响应命令字节（type<<4|sub<<1|more）
- *   [5:6]  = 数据长度 LE
- *   [7..]  = 数据（+ 末尾校验和或 0x88）
- *
- * 传输：按 64 字节块发送，每块补齐到 64 字节。
- */
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* 外层帧头为类型、两字节小端载荷长度、头部累加和。
+ * 明文载荷附带命令、长度和校验字节，TLS 载荷直接传递记录。 */
 #include <time.h>
 #include <stdlib.h>
 #include <string.h>
@@ -55,8 +28,9 @@ static int usb_send_chunks(struct goodix_dev *d, const uint8_t *frame, uint16_t 
         uint16_t n = total - off;
         if (n > 64)
             n = 64;
-        memset(chunk, 0, sizeof(chunk));
-        memcpy(chunk, &frame[off], n);
+        memcpy(chunk, frame + off, n);
+        if (n < sizeof(chunk))
+            memset(chunk + n, 0, sizeof(chunk) - n);
         if (gx_usb_write(d, chunk, 64) != 64)
             return -2;
         off = (uint16_t)(off + n);
