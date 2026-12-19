@@ -147,7 +147,7 @@ int gx_fdt_check_finger(struct goodix_dev *d, const uint8_t *img)
         ret = 2;
     else
         ret = 0;
-    LOG("capture: finger check ret=%d (%s) [v38=%u v39=%d v40=%u v41=%d "
+    fp_dbg("capture: finger check ret=%d (%s) [v38=%u v39=%d v40=%u v41=%d "
         "v51=%d v52=%d T=%u]", ret,
         ret == 1 ? "finger down" : ret == 2 ? "void" :
         ret == 3 ? "bad" : "temperature",
@@ -196,7 +196,7 @@ static void handle_fdt_frame(struct goodix_dev *d, const uint8_t *p,
 {
     const uint8_t *data = &p[3];
     uint16_t touchflag;
-    LOG("capture: FDT event IrqStatus=0x%x%s", irq,
+    fp_dbg("capture: FDT event IrqStatus=0x%x%s", irq,
         irq == 2 ? " (finger down)" :
         irq == 0x200 ? " (finger up)" :
         irq == 0x100 ? " (manual sample)" : "");
@@ -250,7 +250,7 @@ static int acc_take(struct goodix_dev *d, uint8_t *out, uint16_t *outlen,
     uint16_t v19 = (uint16_t)(d->rx_acc[1] | (d->rx_acc[2] << 8));
     size_t total = 3 + v19;
     if (v19 < 4 || total > sizeof(d->rx_acc)) {
-        LOG("capture: TLS payload desync (v19=%u), resync", v19);
+        fp_dbg("capture: TLS payload desync (v19=%u), resync", v19);
         d->rx_acc_len = 0;
         return 0;
     }
@@ -309,13 +309,6 @@ static int next_payload(struct goodix_dev *d, uint8_t *out, uint16_t *outlen,
         /* 明文帧至少包含命令和两字节长度。 */
         if (flen < 7 || flen - 4 > cap)
             continue;
-        if (gx_debug) {
-            fprintf(stderr, "[goodix] capture: frame %uB cmd=0x%02x dlen=%u [",
-                    flen, frame[4], frame[5] | (frame[6] << 8));
-            for (uint16_t i = 7; i < flen && i < 7 + 16; i++)
-                fprintf(stderr, "%02X ", frame[i]);
-            fprintf(stderr, "]\n");
-        }
         memcpy(out, &frame[4], (size_t)(flen - 4));
         *outlen = (uint16_t)(flen - 4);
         return 1;
@@ -333,7 +326,7 @@ static int dispatch_payload(struct goodix_dev *d, const uint8_t *pl,
 {
     if (is_tls_reconnect_req(pl, plen)) {
         /* 设备数据 cmd0==13 cmd1==5 -> 触发 TLS 服务端重连 */
-        LOG("capture: device requested TLS reconnect (0xDA)");
+        fp_dbg("capture: device requested TLS reconnect (0xDA)");
         if (d->tls) {
             gx_tls_capture_mode(d, 0);   /* 握手期 bio 要自己读 USB */
             int r = gx_tls_reconnect(d);
@@ -345,7 +338,7 @@ static int dispatch_payload(struct goodix_dev *d, const uint8_t *pl,
         return 0;
     }
     if (is_pov_frame(pl, plen)) {
-        LOG("capture: POV frame - finger present");
+        fp_dbg("capture: POV frame - finger present");
         return 0;
     }
     {
@@ -364,7 +357,7 @@ static int dispatch_payload(struct goodix_dev *d, const uint8_t *pl,
                 img_req && !*img_req) {
                 uint8_t im[2] = { 1, 0 };
                 *img_req = irq;
-                LOG("capture: finger touch (irq 0x%x), request image "
+                fp_dbg("capture: finger touch (irq 0x%x), request image "
                     "(SetMode Image 0x20 [1,0])", irq);
                 gx_send_cmd(d, 0x20, im, 2, 200);
             }
@@ -450,9 +443,9 @@ int gx_fdt_sample_base(struct goodix_dev *d)
         req[0] = 9;                     /* FDT 手动采样 */
         req[1] = 1;                     /* a3=1：携带当前 down 表 */
         memcpy(&req[2], d->fdt_down_base, 12);
-        LOG("FDT manual sample try %d (0x36 [9,1,table12])", attempt + 1);
+        fp_dbg("FDT manual sample try %d (0x36 [9,1,table12])", attempt + 1);
         if (gx_send_cmd(d, 0x36, req, sizeof(req), 200) < 0) {
-            LOG("FDT manual cmd send failed");
+            fp_dbg("FDT manual cmd send failed");
             continue;
         }
         int deadline = 1500;
@@ -472,18 +465,18 @@ int gx_fdt_sample_base(struct goodix_dev *d)
                 if (gx_fdt_learn_down_base(d, raw) == 0) {
                     d->base_valid = true;
                     d->base_dirty = true;
-                    LOG("FDT base sampled ok (IrqStatus=0x100)");
+                    fp_dbg("FDT base sampled ok (IrqStatus=0x100)");
                     if (tls)
                         gx_tls_capture_mode(d, 0);
                     return 0;
                 }
-                LOG("FDT sample invalid, retry");
+                fp_dbg("FDT sample invalid, retry");
                 break;
             }
             /* 采样期间检测到手指（down/up 事件）：本轮作废重采
              *（参考实现用 delta 比对两次采样判断是否沾手指） */
             if (irq == 2 || irq == 0x200) {
-                LOG("FDT sample disturbed by finger (irq 0x%x), retry", irq);
+                fp_dbg("FDT sample disturbed by finger (irq 0x%x), retry", irq);
                 break;
             }
         }
@@ -511,12 +504,12 @@ static void arm_fdt_down(struct goodix_dev *d)
         uint16_t ts = (uint16_t)(tv.tv_sec % 60 * 1000 + tv.tv_usec / 1000);
         fdt[14] = (uint8_t)ts;
         fdt[15] = (uint8_t)(ts >> 8);
-        LOG("capture: arming finger detect (FDT down with base, 0x32)");
+        fp_dbg("capture: arming finger detect (FDT down with base, 0x32)");
         gx_send_cmd(d, 0x32, fdt, sizeof(fdt), 200);
     } else {
         uint8_t fdt[4] = { 8, 0, d->fdt_down_base[0],
                            d->fdt_down_base[1] };
-        LOG("capture: arming finger detect "
+        fp_dbg("capture: arming finger detect "
             "(FDT down default-config, 0x32)");
         gx_send_cmd(d, 0x32, fdt, sizeof(fdt), 200);
     }
@@ -529,16 +522,16 @@ int gx_capture_base_image(struct goodix_dev *d)
 {
     uint8_t im[2] = { 1, 0 };
     uint16_t sz = 0;
-    LOG("capture base image (SetMode Image 0x20 [1,0], no-finger frame)");
+    fp_dbg("capture base image (SetMode Image 0x20 [1,0], no-finger frame)");
     gx_send_cmd(d, 0x20, im, 2, 200);
     if (wait_image(d, d->img_base, &sz, 4000, 1, NULL) != 0 ||
         sz != d->img_size) {
-        LOG("base image capture failed (sz=%u)", sz);
+        fp_dbg("base image capture failed (sz=%u)", sz);
         return -1;
     }
     d->img_base_valid = true;
     d->base_dirty = true;
-    LOG("base image captured (%u B) - goodix.dat imagebase", sz);
+    fp_dbg("base image captured (%u B) - goodix.dat imagebase", sz);
     return 0;
 }
 
@@ -584,7 +577,7 @@ int gx_capture_fresh_image(struct goodix_dev *d)
         /* 超时/失败：图像请求可能仍挂在 MCU 上，再叠一个请求会卡死后续
          * 取图——本次 open 内停用新鲜帧。 */
         d->fresh_broken = true;
-        LOG("fresh no-finger frame failed (%d, sz=%u) - disabled for this "
+        fp_dbg("fresh no-finger frame failed (%d, sz=%u) - disabled for this "
             "session, using stored base", r, sz);
         return -1;
     }
@@ -607,18 +600,18 @@ int gx_capture_fresh_image(struct goodix_dev *d)
         p.fresh_base = 0;
         if (d->img_fresh_valid || gx_imgproc_signal(d, &p, tmp, &sig) != 0 ||
             sig.ridge >= maxridge) {
-            LOG("fresh no-finger frame rejected: dc=%.0f ridge=%.1f vs %s "
+            fp_dbg("fresh no-finger frame rejected: dc=%.0f ridge=%.1f vs %s "
                 "(finger on sensor?)", dc, sig.ridge,
                 d->img_fresh_valid ? "last fresh" : "stored base");
             free(tmp);
             return 1;
         }
-        LOG("fresh no-finger frame: stored base drifted (dc=%.0f) but no "
+        fp_dbg("fresh no-finger frame: stored base drifted (dc=%.0f) but no "
             "ridge structure (%.1f), accepted", dc, sig.ridge);
     }
     memcpy(d->img_fresh, tmp, sz);
     d->img_fresh_valid = true;
-    LOG("fresh no-finger frame ok (dc=%.0f)", dc);
+    fp_dbg("fresh no-finger frame ok (dc=%.0f)", dc);
     free(tmp);
     return 0;
 }
@@ -657,7 +650,7 @@ int gx_wait_finger_up(struct goodix_dev *d, int timeout_ms)
         handle_fdt_frame(d, pl, plen, irq);
         if (irq == 0x200 || irq == 2) {
             /* 0x200=抬起；2=抬起后又按下（边缘抖动）：都视为本轮结束 */
-            LOG("capture: finger up (irq 0x%x)", irq);
+            fp_dbg("capture: finger up (irq 0x%x)", irq);
             ret = 0;
             break;
         }
@@ -700,7 +693,7 @@ int gx_capture(struct goodix_dev *d, uint8_t *img, uint16_t *size)
         uint8_t st[16] = { 0 };
         int sr = gx_get_mcu_state(d, st);
         if (sr == 0) {
-            LOG("MCU state: %02X %02X %02X %02X %02X %02X %02X %02X "
+            fp_dbg("MCU state: %02X %02X %02X %02X %02X %02X %02X %02X "
                 "(POV_valid=%d tls_conn=%d locked=%d)",
                 st[0], st[1], st[2], st[3], st[4], st[5], st[6], st[7],
                 (st[1] & 1) ? 1 : 0, (st[1] & 2) ? 1 : 0,
@@ -709,18 +702,18 @@ int gx_capture(struct goodix_dev *d, uint8_t *img, uint16_t *size)
             /* 取图前置的 TLS 活性检查：host 认为 TLS 已建立但 MCU
              * 报 isTlsConnected==0 -> 触发 TLS 服务端重连 */
             if (d->tls_inited && !(st[1] & 0x02)) {
-                LOG("MCU reports TLS not connected, reconnecting");
+                fp_dbg("MCU reports TLS not connected, reconnecting");
                 gx_tls_reconnect(d);
             }
         } else {
-            LOG("GetMcuState failed (%d)", sr);
+            fp_dbg("GetMcuState failed (%d)", sr);
         }
     }
 
     /* step 2: POV 唤醒 - 仅当 MCU 报 isPOVImageValid（POV 条件
      * state[1]&1）；否则走普通路径发 FDT down 布防手指检测。 */
     if (pov_valid) {
-        LOG("capture: POV image valid, WakeupMCU (0xD2 {0,0})");
+        fp_dbg("capture: POV image valid, WakeupMCU (0xD2 {0,0})");
         uint8_t wake[2] = { 0, 0 };
         gx_send_cmd(d, 0xD2, wake, 2, 200);   /* evt=-1, 等 ACK 由读循环跳过 */
         usleep(300000);                        /* 让 MCU 进入检测状态 */
@@ -729,7 +722,7 @@ int gx_capture(struct goodix_dev *d, uint8_t *img, uint16_t *size)
          * data=[1,0]；设置模式 "setmode: Image"）。
          * MCU 立即曝光推一帧图像，不需要 FDT 触发。 */
         uint8_t im[2] = { 1, 0 };
-        LOG("capture: SetMode Image (0x20 [1,0]) - direct exposure");
+        fp_dbg("capture: SetMode Image (0x20 [1,0]) - direct exposure");
         gx_send_cmd(d, 0x20, im, 2, 200);
     } else {
         /* 新鲜无手指帧：紧邻手指帧的基线（标定 dump / FRESH_BASE 模式） */
@@ -739,9 +732,8 @@ int gx_capture(struct goodix_dev *d, uint8_t *img, uint16_t *size)
         arm_fdt_down(d);
     }
 
-    LOG("capture: waiting for device-pushed image frame (tls=%d)",
+    fp_dbg("capture: waiting for device-pushed image frame (tls=%d)",
         d->tls_inited ? 1 : 0);
-    LOG("capture: PLACE YOUR FINGER ON THE SENSOR NOW");
 
     /* step 3: 等设备推送 cmd0=2 图像帧，拿到后做主机侧手指判别：
      *  1 finger      -> 接受交付
@@ -772,7 +764,7 @@ int gx_capture(struct goodix_dev *d, uint8_t *img, uint16_t *size)
             if (v == 1 || v == -1)
                 break;
             if (++rejects > 4) {
-                LOG("capture: too many rejected frames, giving up");
+                fp_dbg("capture: too many rejected frames, giving up");
                 r = -2;
                 break;
             }
@@ -780,19 +772,19 @@ int gx_capture(struct goodix_dev *d, uint8_t *img, uint16_t *size)
                 /* #5: 连续反向空帧，只重采检测表。有效取图后再保存。 */
                 if (d->capture_stop)
                     return -4;
-                LOG("capture: repeated reverse void frames, resampling FDT down");
+                fp_dbg("capture: repeated reverse void frames, resampling FDT down");
                 if (gx_fdt_sample_base(d) != 0)
-                    LOG("capture: FDT resample failed");
+                    fp_dbg("capture: FDT resample failed");
                 if (d->capture_stop)
                     return -4;
             } else if (v == 0) {
                 /* 温度漂移处理：重建基线 -> FDT DOWN */
-                LOG("capture: temperature drift, rebuild all base");
+                fp_dbg("capture: temperature drift, rebuild all base");
                 gx_fdt_sample_base(d);
                 if (gx_capture_base_image(d) == 0)
                     gx_base_save(d);
             } else {
-                LOG("capture: %s frame rejected, re-arm FDT down",
+                fp_dbg("capture: %s frame rejected, re-arm FDT down",
                     v == 2 ? "void" : "bad");
             }
             arm_fdt_down(d);
@@ -801,7 +793,7 @@ int gx_capture(struct goodix_dev *d, uint8_t *img, uint16_t *size)
 
     if (r == 0) {
         d->have_image = true;
-        LOG("captured %u bytes", size ? *size : 0);
+        fp_dbg("captured %u bytes", size ? *size : 0);
         /* 取图收尾："to get upbase and to set FDT UP" ->
          * SetMode(3,2,1) = cmd (3<<4)|(2<<1) = 0x34，
          * data=[10, 1, fdt_up_base 12B]，布防手指抬起检测（为下次采集
@@ -817,7 +809,7 @@ int gx_capture(struct goodix_dev *d, uint8_t *img, uint16_t *size)
         if (d->base_dirty)
             gx_base_save(d);
     } else {
-        LOG("no image frame received (finger not detected?)");
+        fp_dbg("no image frame received (finger not detected?)");
     }
     return r;
 }

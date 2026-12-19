@@ -23,7 +23,7 @@
  *
  * SPDX-License-Identifier: LGPL-2.1-or-later
  */
-#define FP_COMPONENT "goodixgf"
+#include "goodix.h"
 
 #include <glib.h>
 #include <math.h>
@@ -32,7 +32,6 @@
 
 #include "drivers_api.h"
 
-#include "goodix.h"
 #include "fpi-context.h"
 
 /* 协议核心支持其他传感器几何参数，但本 libfprint 图像配置仅为 80x64
@@ -40,9 +39,7 @@
 #define GOODIXGF_IMG_W  80
 #define GOODIXGF_IMG_H  64
 
-/* SIGFM 匹配阈值。SIGFM 得分是几何一致的匹配关键点对的数量：真实匹配
- * 得分在数百以上，误匹配得分为 0（低于 min_match）。新 enrollment 后用
- * GOODIX_DEBUG=1 日志（"sigfm score %d/%d"）在设备上校准。 */
+/* SIGFM 分数为几何一致的匹配关键点对数。 */
 #define GF_SIGFM_SCORE_THRESHOLD 20
 
 /* SIGFM 直接对 image->data 原样提取 SIFT 关键点并忽略颜色标志；
@@ -79,12 +76,12 @@ struct _FpiDeviceGoodixGF
 
   struct goodix_dev *gx;          /* 核心设备状态（工作线程持有） */
   GThread          *worker;       /* 阻塞式核心工作线程 */
-  guint64           generation;
+  GMainContext     *context;
+  gint              generation;
   gint              worker_stop;  /* 跨线程原子访问 */
 
   /* enroll 多样性控制：字段在 main context（gf_activate）初始化，
    * 之后仅在采集 worker 线程访问。 */
-  gboolean          enroll;            /* 当前会话是否为 enroll */
   int               accepted_count;    /* 已接受的 enroll 帧数 */
   uint8_t         (*accepted)[GF_ENROLL_NPIX]; /* 已接受帧：enroll 时堆分配
                                                 * MAX_STAGES 块（内联会超 GObject
@@ -118,27 +115,26 @@ static const FpIdEntry id_table[] = {
   { .vid = 0,      .pid = 0      },
 };
 
-/* 判断新帧是否与某张已接受帧"同一位置重复"。80x64 单帧只覆盖手指一小块
- * 区域：位置相同则图像几乎一致（SIFT 关键点几乎一致），位置不同则差异
- * 显著。判据为图像平均绝对差，低于 GF_ENROLL_MIN_DIFF 判为重复。返回
- * TRUE = 与某帧重复，应拒绝交付并提示换位置重按。 */
+/* 分块累加绝对差。一旦达到门限，后续像素无法使该帧成为重复帧。 */
 static gboolean
 gf_enroll_frame_dup (const uint8_t *new8,
-                     const uint8_t (*accepted)[GF_ENROLL_NPIX], int n)
+                     const uint8_t (*accepted)[GF_ENROLL_NPIX], int n,
+                     double min_diff)
 {
-  gdouble min_diff = gf_threshold ("GOODIX_ENROLL_MIN_DIFF", GF_ENROLL_MIN_DIFF);
-
-  if (min_diff <= 0.0)
-    return FALSE;               /* 显式禁用多样性检查 */
   for (int i = 0; i < n; i++)
     {
-      gint64 sum = 0;
-      for (int k = 0; k < GF_ENROLL_NPIX; k++)
+      guint sum = 0;
+      for (int row = 0; row < GF_ENROLL_NPIX; row += GOODIXGF_IMG_W)
         {
-          gint d = (gint)new8[k] - (gint)accepted[i][k];
-          sum += d < 0 ? -d : d;
+          for (int k = row; k < row + GOODIXGF_IMG_W; k++)
+            {
+              int d = new8[k] - accepted[i][k];
+              sum += ABS (d);
+            }
+          if ((double) sum / GF_ENROLL_NPIX >= min_diff)
+            break;
         }
-      if ((gdouble)sum / GF_ENROLL_NPIX < min_diff)
+      if ((double) sum / GF_ENROLL_NPIX < min_diff)
         return TRUE;
     }
   return FALSE;
@@ -151,7 +147,7 @@ gf_enroll_frame_dup (const uint8_t *new8,
 typedef struct
 {
   FpiDeviceGoodixGF *self;
-  guint64            generation;
+  gint               generation;
   GSourceFunc        deliver;
   FpImage           *image;          /* 用于 image_captured */
   GError            *error;          /* 用于 open/session 错误 */
@@ -173,19 +169,28 @@ static gboolean
 gf_msg_dispatch (gpointer data)
 {
   GfMainMsg *msg = data;
-  if (msg->generation == msg->self->generation &&
-      !g_atomic_int_get (&msg->self->worker_stop))
+  if (!g_atomic_int_get (&msg->self->worker_stop) &&
+      msg->generation == g_atomic_int_get (&msg->self->generation))
     msg->deliver (msg);
   return G_SOURCE_REMOVE;
 }
 
 static void
-gf_queue (GfMainMsg *msg, GSourceFunc deliver)
+gf_post_event (FpiDeviceGoodixGF *self, GSourceFunc deliver,
+               FpImage *image, GError *error, gboolean present, gint stages)
 {
-  /* Only changed by the owner before spawning a worker, after joining its predecessor. */
-  msg->generation = msg->self->generation;
+  GfMainMsg *msg = g_new0 (GfMainMsg, 1);
+  msg->self = g_object_ref (self);
+  msg->image = image;
+  msg->error = error;
+  msg->present = present;
+  msg->enroll_stages = stages;
+  msg->generation = g_atomic_int_get (&msg->self->generation);
   msg->deliver = deliver;
-  g_idle_add_full (G_PRIORITY_DEFAULT_IDLE, gf_msg_dispatch, msg, gf_msg_free);
+  g_autoptr(GSource) source = g_idle_source_new ();
+  g_source_set_priority (source, G_PRIORITY_DEFAULT);
+  g_source_set_callback (source, gf_msg_dispatch, msg, gf_msg_free);
+  g_source_attach (source, msg->self->context);
 }
 
 static gboolean
@@ -209,17 +214,37 @@ gf_on_image_captured (gpointer user_data)
   if (msg->enroll_stages > 0)
     fpi_device_set_nr_enroll_stages (FP_DEVICE (msg->self),
                                      msg->enroll_stages);
-  if (msg->generation != msg->self->generation || g_atomic_int_get (&msg->self->worker_stop))
+  if (msg->generation != g_atomic_int_get (&msg->self->generation) || g_atomic_int_get (&msg->self->worker_stop))
     return G_SOURCE_REMOVE;
   fpi_image_device_image_captured (FP_IMAGE_DEVICE (msg->self),
                                    g_steal_pointer (&msg->image));
   return G_SOURCE_REMOVE;
 }
 
+static void
+gf_join_worker (FpiDeviceGoodixGF *self)
+{
+  g_clear_pointer (&self->worker, g_thread_join);
+  g_clear_pointer (&self->context, g_main_context_unref);
+}
+
+static void
+gf_start_worker (FpiDeviceGoodixGF *self, const char *name, GThreadFunc run)
+{
+  /* 上一个线程退出后才能替换回调上下文和会话编号。 */
+  self->context = g_main_context_ref_thread_default ();
+  g_atomic_int_inc (&self->generation);
+  g_atomic_int_set (&self->worker_stop, FALSE);
+  self->worker = g_thread_new (name, run, self);
+}
+
 static gboolean
 gf_on_open_complete (gpointer user_data)
 {
   GfMainMsg *msg = user_data;
+  gf_join_worker (msg->self);
+  if (msg->error)
+    g_clear_pointer (&msg->self->gx, g_free);
   fpi_image_device_open_complete (FP_IMAGE_DEVICE (msg->self),
                                   g_steal_pointer (&msg->error));
   return G_SOURCE_REMOVE;
@@ -238,33 +263,8 @@ static void
 gf_post (FpiDeviceGoodixGF *self, GSourceFunc func,
          FpImage *image, GError *error, gboolean present)
 {
-  GfMainMsg *msg = g_new0 (GfMainMsg, 1);
-  /* worker 线程可能在 idle 回调执行前退出/设备被释放，持引用防 UAF */
-  msg->self = g_object_ref (self);
-  msg->image = image;
-  msg->error = error;
-  msg->present = present;
-  gf_queue (msg, func);
+  gf_post_event (self, func, image, error, present, 0);
 }
-
-/* 交付一个收尾帧并在主上下文下调基类 nr_enroll_stages 到 target_stages。
- * 用于 enroll 收敛：把当前（重复）帧作为模板的最后一帧交给基类，同时把
- * nr_enroll_stages 改为 accepted_count + 1，使基类在下一次 minutiae_detected
- * 后提前完成。时序：仅在主上下文（gf_on_image_captured）中触发 setter，
- * 保证先改值后交付帧。 */
-static void
-gf_post_enroll_close (FpiDeviceGoodixGF *self, FpImage *image, gint target_stages)
-{
-  GfMainMsg *msg = g_new0 (GfMainMsg, 1);
-  msg->self = g_object_ref (self);
-  msg->image = image;
-  msg->enroll_stages = target_stages;
-  gf_queue (msg, gf_on_image_captured);
-}
-
-/* ------------------------------------------------------------------ */
-/* 核心 -> libfprint 事件回调（工作线程上下文）         */
-/* ------------------------------------------------------------------ */
 
 static void
 gf_core_event_cb (struct goodix_dev *gxdev, int event, void *user)
@@ -292,10 +292,14 @@ gf_capture_worker (gpointer user_data)
 {
   FpiDeviceGoodixGF *self = user_data;
   struct goodix_dev *gx = self->gx;
-  uint8_t *img = g_malloc (GF_IMG_MAX);
+  g_autofree uint8_t *img = g_malloc (GF_IMG_MAX);
   int empty_rounds = 0;
   struct gx_imgproc_params p = GX_IMGPROC_SIGFM_PARAMS;
   double min_ridge = gf_threshold ("GOODIX_MIN_RIDGE", GF_MIN_RIDGE);
+
+  double min_diff = self->accepted
+                    ? gf_threshold ("GOODIX_ENROLL_MIN_DIFF", GF_ENROLL_MIN_DIFF)
+                    : 0;
 
   gx_imgproc_apply_env (&p);
 
@@ -325,8 +329,7 @@ gf_capture_worker (gpointer user_data)
                 {
                   fp_warn ("frame quality insufficient or unavailable, retrying");
                   gf_post (self, gf_on_retry_scan, NULL, NULL, FALSE);
-                  gx_wait_finger_up (gx, 15000);
-                  continue;
+                  goto wait_release;
                 }
             }
 
@@ -336,8 +339,7 @@ gf_capture_worker (gpointer user_data)
               fp_warn ("frame conversion failed");
               g_object_unref (fimg);
               gf_post (self, gf_on_retry_scan, NULL, NULL, FALSE);
-              gx_wait_finger_up (gx, 15000);
-              continue;
+              goto wait_release;
             }
           /* 这是一个完整的按压帧。SIGFM 使用对尺度/旋转不敏感的 SIFT
            * 关键点；保持 FPI_IMAGE_PARTIAL 不设置，因为设置后会被裁剪
@@ -355,11 +357,11 @@ gf_capture_worker (gpointer user_data)
            *   接受该帧作为收尾帧，并在主上下文把基类 nr_enroll_stages 下调
            *   为 accepted_count + 1，使基类提前完成。verify/identify 每次
            *   会话只交付一帧，不受影响。 */
-          if (self->enroll && !self->enroll_converged)
+          if (min_diff > 0 && !self->enroll_converged)
             {
               if (self->accepted_count > 0 &&
                   gf_enroll_frame_dup (fimg->data, self->accepted,
-                                       self->accepted_count))
+                                       self->accepted_count, min_diff))
                 {
                   self->dup_streak++;
                   if (self->accepted_count >= GF_ENROLL_MIN_STAGES &&
@@ -369,10 +371,9 @@ gf_capture_worker (gpointer user_data)
                       self->enroll_converged = TRUE;
                       fp_info ("enroll coverage converged at %d stages",
                                self->accepted_count + 1);
-                      gf_post_enroll_close (self, fimg,
+                      gf_post_event (self, gf_on_image_captured, fimg, NULL, FALSE,
                                             self->accepted_count + 1);
-                      gx_wait_finger_up (gx, 15000);
-                      continue;
+                      goto wait_release;
                     }
                   fp_warn ("enroll press too similar to a previous one - "
                            "move finger and try again");
@@ -380,8 +381,7 @@ gf_capture_worker (gpointer user_data)
                   g_object_unref (fimg);
                   /* 等手指抬起，基类 retry-scan 后回 await-finger-on，
                    * 等待下一次位置不同的按压。 */
-                  gx_wait_finger_up (gx, 15000);
-                  continue;
+                  goto wait_release;
                 }
               self->dup_streak = 0;
               if (self->accepted_count < GF_ENROLL_MAX_STAGES)
@@ -393,11 +393,10 @@ gf_capture_worker (gpointer user_data)
                   gx->img_w, gx->img_h);
           gf_post (self, gf_on_image_captured, fimg, NULL, FALSE);
 
-          /* 等手指抬起（FDT up 由 gx_capture 收尾的 0x34 布防）；
-           * FP_FINGER_STATUS_NONE 由事件回调在 IrqStatus=0x200 到达时
-           * 上报。超时（-2/-3，MCU 未推抬起事件）时兜底上报一次 NONE，
-           * 避免基类停在 AWAIT_FINGER_OFF；-4 为取消，基类已 deactivating，
-           * 不再上报。 */
+wait_release:
+          /* 重试和收尾帧也需在抬指事件丢失时解除等待。 */
+          if (g_atomic_int_get (&self->worker_stop))
+            break;
           {
             int up = gx_wait_finger_up (gx, 15000);
             if (up != 0 && up != -4)
@@ -410,7 +409,8 @@ gf_capture_worker (gpointer user_data)
        * deactivate 经 gx_capture_cancel 随时可中断）。TLS 通道错误
        * （-3）短暂退避后重试，避免热循环。 */
       if (r == -3)
-        g_usleep (200 * 1000);
+        for (int i = 0; i < 10 && !g_atomic_int_get (&self->worker_stop); i++)
+          g_usleep (20 * 1000);
       if (++empty_rounds >= 50)
         {
           fp_warn ("no fingerprint frame after %d rounds, keep waiting",
@@ -419,7 +419,6 @@ gf_capture_worker (gpointer user_data)
         }
     }
 
-  g_free (img);
   fp_dbg ("capture worker exiting");
   return NULL;
 }
@@ -460,7 +459,7 @@ gf_open_worker (gpointer user_data)
     }
   else
     {
-      gx_transport_close (gx);   /* 释放 USB；gf_img_close 会再调（幂等） */
+      gx_transport_close (gx);
       if (!g_atomic_int_get (&self->worker_stop))
         gf_post (self, gf_on_open_complete, NULL,
                  g_error_new (FP_DEVICE_ERROR, FP_DEVICE_ERROR_GENERAL,
@@ -479,15 +478,20 @@ gf_img_open (FpImageDevice *dev)
 {
   FpiDeviceGoodixGF *self = FPI_DEVICE_GOODIXGF (dev);
 
-  self->generation++;
-  g_atomic_int_set (&self->worker_stop, FALSE);
-  /* 核心设备状态在主线程预先分配并挂到 self->gx：open 进行中 close 也能
-   * 通过 gx_capture_cancel 中断长初始化（evk 唤醒重试/重枚举轮询会检查
-   * capture_stop 快速退出），close 线程 join 不会等上十几秒。 */
   self->gx = g_malloc0 (sizeof (*self->gx));
   self->gx->vid = GOODIX_VID;
   self->gx->pid = GOODIX_PID_5125;
-  self->worker = g_thread_new ("goodixgf-open", gf_open_worker, self);
+  gf_start_worker (self, "goodixgf-open", gf_open_worker);
+}
+
+static void
+gf_stop_worker (FpiDeviceGoodixGF *self)
+{
+  g_atomic_int_set (&self->worker_stop, TRUE);
+  if (self->gx)
+    gx_capture_cancel (self->gx);
+  gf_join_worker (self);
+  g_clear_pointer (&self->accepted, g_free);
 }
 
 static void
@@ -495,17 +499,12 @@ gf_img_close (FpImageDevice *dev)
 {
   FpiDeviceGoodixGF *self = FPI_DEVICE_GOODIXGF (dev);
 
-  g_atomic_int_set (&self->worker_stop, TRUE);
-  /* self->gx 在 gf_img_open 就绪（open 失败也保留），取消总能送达；
-   * 核心的初始化/采集/重枚举轮询都会检查 capture_stop 快速退出。 */
-  if (self->gx)
-    gx_capture_cancel (self->gx);
-  g_clear_pointer (&self->worker, g_thread_join);
+  gf_stop_worker (self);
 
   if (self->gx)
     {
       gx_capture_set_event_cb (self->gx, NULL, NULL);
-      gx_transport_close (self->gx);   /* open 失败路径已关过，幂等 */
+      gx_transport_close (self->gx);
       g_clear_pointer (&self->gx, g_free);
     }
   fpi_image_device_close_complete (dev, NULL);
@@ -523,29 +522,24 @@ gf_activate (FpImageDevice *dev)
                             "device not initialised"));
       return;
     }
-  /* 已完成的 open 线程仍持有一个可 join 的 GThread 句柄。 */
-  g_clear_pointer (&self->worker, g_thread_join);
   /* enroll 时启用多样性检查（按压位置须分散，动态采样见 gf_capture_worker）；
    * verify/identify/capture 每次会话只交付一帧，无需检查。 */
-  self->enroll = fpi_device_get_current_action (FP_DEVICE (dev)) ==
-                 FPI_DEVICE_ACTION_ENROLL;
+  gboolean enroll = fpi_device_get_current_action (FP_DEVICE (dev)) ==
+                    FPI_DEVICE_ACTION_ENROLL;
   self->accepted_count = 0;
   self->dup_streak = 0;
   self->enroll_converged = FALSE;
   /* 多样性检查用的已接受帧缓冲放堆上（MAX_STAGES x NPIX 会超 GObject 实例
    * 64KB 上限）；仅 enroll 会话需要。 */
-  g_clear_pointer (&self->accepted, g_free);
-  if (self->enroll)
-    self->accepted = g_malloc0 ((gsize) GF_ENROLL_MAX_STAGES * GF_ENROLL_NPIX);
+  if (enroll)
+    self->accepted = g_malloc_n (GF_ENROLL_MAX_STAGES, GF_ENROLL_NPIX);
   /* nr_enroll_stages 是实例字段，可能在上次 enroll 收敛时被运行期下调，
    * 每次会话开始复位到上限，保证动态采样有完整的收敛空间。gf_activate
    * 运行于主上下文，此处调用 setter 安全。 */
   fpi_device_set_nr_enroll_stages (FP_DEVICE (dev), GF_ENROLL_MAX_STAGES);
   /* Reset only before starting the worker so a pending cancel survives frame boundaries. */
   self->gx->capture_stop = 0;
-  self->generation++;
-  g_atomic_int_set (&self->worker_stop, FALSE);
-  self->worker = g_thread_new ("goodixgf-capture", gf_capture_worker, self);
+  gf_start_worker (self, "goodixgf-capture", gf_capture_worker);
   fpi_image_device_activate_complete (dev, NULL);
 }
 
@@ -554,11 +548,7 @@ gf_deactivate (FpImageDevice *dev)
 {
   FpiDeviceGoodixGF *self = FPI_DEVICE_GOODIXGF (dev);
 
-  g_atomic_int_set (&self->worker_stop, TRUE);
-  if (self->gx)
-    gx_capture_cancel (self->gx);
-  g_clear_pointer (&self->worker, g_thread_join);
-  g_clear_pointer (&self->accepted, g_free);
+  gf_stop_worker (self);
   fpi_image_device_deactivate_complete (dev, NULL);
 }
 

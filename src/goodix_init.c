@@ -160,14 +160,14 @@ static int evk_with_retry(struct goodix_dev *d, uint8_t out[64])
         r = gx_dev_evk(d, out);
         if (r == 0)
             return 0;
-        LOG("GetEvkVersion try %d failed (%d)", i + 1, r);
+        fp_dbg("GetEvkVersion try %d failed (%d)", i + 1, r);
         usleep(100000);
     }
 
     /* 层级 1：MCU 软复位 0xA2 {2,20}。唤醒休眠 / 冷启动的 MCU。 */
     if (gx_stop_requested(d))
         return -4;
-    LOG("wake L1: soft-reset MCU (0xA2 {2,20})");
+    fp_dbg("wake L1: soft-reset MCU (0xA2 {2,20})");
     uint8_t reset_mcu[2] = { 2, 20 };
     gx_send_cmd(d, 0xA2, reset_mcu, 2, 100);
     usleep(600000);
@@ -175,12 +175,12 @@ static int evk_with_retry(struct goodix_dev *d, uint8_t out[64])
     r = gx_dev_evk(d, out);
     if (r == 0)
         return 0;
-    LOG("GetEvkVersion after L1 wake failed (%d)", r);
+    fp_dbg("GetEvkVersion after L1 wake failed (%d)", r);
 
     /* 层级 2：复位 MCU + 传感器 0xA2 {3,20} */
     if (gx_stop_requested(d))
         return -4;
-    LOG("wake L2: soft-reset MCU+sensor (0xA2 {3,20})");
+    fp_dbg("wake L2: soft-reset MCU+sensor (0xA2 {3,20})");
     uint8_t reset_both[2] = { 3, 20 };
     gx_send_cmd(d, 0xA2, reset_both, 2, 100);
     usleep(600000);
@@ -188,7 +188,7 @@ static int evk_with_retry(struct goodix_dev *d, uint8_t out[64])
     r = gx_dev_evk(d, out);
     if (r == 0)
         return 0;
-    LOG("GetEvkVersion after L2 wake failed (%d)", r);
+    fp_dbg("GetEvkVersion after L2 wake failed (%d)", r);
 
     /* 层级 3：USB 端口复位（设备加入时主机侧通常会自动执行；
      * libusb_open 不会）。重新唤醒 MCU 的 USB 外设。
@@ -198,20 +198,20 @@ static int evk_with_retry(struct goodix_dev *d, uint8_t out[64])
      * 内核重新绑定 cdc_acm 导致句柄失效的情况。 */
     if (gx_stop_requested(d))
         return -4;
-    LOG("wake L3: USB port reset + retry");
+    fp_dbg("wake L3: USB port reset + retry");
     gx_usb_reset(d);
     usleep(600000);
     memset(out, 0, 64);
     r = gx_dev_evk(d, out);
     if (r == 0)
         return 0;
-    LOG("GetEvkVersion after L3 USB reset failed (%d)", r);
+    fp_dbg("GetEvkVersion after L3 USB reset failed (%d)", r);
     if (gx_transport_reopen(d, 5000) == 0) {
         memset(out, 0, 64);
         r = gx_dev_evk(d, out);
         if (r == 0)
             return 0;
-        LOG("GetEvkVersion after L3 reopen failed (%d)", r);
+        fp_dbg("GetEvkVersion after L3 reopen failed (%d)", r);
     }
 
     return -1;
@@ -247,7 +247,7 @@ static int cmd_download_config(struct goodix_dev *d, const uint8_t *cfg, uint16_
 /* 设置 BESD（device_action 15）：仅本地标志，不下发 USB 命令 */
 static void cmd_set_besd(struct goodix_dev *d, uint8_t en)
 {
-    LOG("SetBesDenable(%d)", en);
+    fp_dbg("SetBesDenable(%d)", en);
     d->besd = en;
 }
 
@@ -261,10 +261,10 @@ static int init_mcu(struct goodix_dev *d)
     /* 版本握手（带重试） */
     r = evk_with_retry(d, evk);
     if (r < 0) {
-        LOG("GetEvkVersion failed - MCU unresponsive");
+        fp_dbg("GetEvkVersion failed - MCU unresponsive");
         return r;
     }
-    LOG("MCU version: %.32s", evk);
+    fp_dbg("MCU version: %.32s", evk);
     memcpy(d->evk, evk, 64);
 
     /* 设置驱动状态：0x97 {1,2}，在版本握手之后执行 */
@@ -278,12 +278,12 @@ static int init_mcu(struct goodix_dev *d)
         uint8_t mcu_state[16] = { 0 };
         int sr = gx_get_mcu_state(d, mcu_state);
         if (sr == 0) {
-            LOG("MCU state: %02X %02X %02X %02X %02X %02X %02X %02X "
+            fp_dbg("MCU state: %02X %02X %02X %02X %02X %02X %02X %02X "
                 "(pov_valid=%d)", mcu_state[0], mcu_state[1], mcu_state[2],
                 mcu_state[3], mcu_state[4], mcu_state[5], mcu_state[6],
                 mcu_state[7], (mcu_state[1] & 2) ? 1 : 0);
         } else {
-            LOG("GetMcuState failed (%d)", sr);
+            fp_dbg("GetMcuState failed (%d)", sr);
         }
     }
 
@@ -293,11 +293,11 @@ static int init_mcu(struct goodix_dev *d)
     if (r == FW_SOFT_RESET) {
         /* MCU is rebooting into APP; stop init, wait for next run.
          *（返回固件软复位标记后停止初始化流程）*/
-        LOG("firmware updated, MCU reset - init deferred");
+        fp_dbg("firmware updated, MCU reset - init deferred");
         return FW_SOFT_RESET;
     }
     if (r < 0) {
-        LOG("firmware update failed (%d)", r);
+        fp_warn("firmware update failed (%d)", r);
         return r;
     }
     /* r == 1 (same version) or 0: continue */
@@ -319,10 +319,10 @@ static int init_mcu(struct goodix_dev *d)
             d->psk_len = 32;
             d->have_psk = true;
             r = 0;
-            LOG("PSK recovered from local store");
+            fp_dbg("PSK recovered from local store");
         }
     } else {
-        LOG("GOODIX_RESET_PSK: ignoring local store, will rewrite");
+        fp_dbg("GOODIX_RESET_PSK: ignoring local store, will rewrite");
     }
     /* 自愈（关键）：本地缓存只是缓存，必须与 MCU 持有同一 PSK，TLS 握手
      * 才可能成功。用 MCU 哈希（0xBB020003）验证本地缓存：
@@ -336,10 +336,10 @@ static int init_mcu(struct goodix_dev *d)
     if (r == 0) {
         int vr = gx_psk_verify_mcu_hash(d);
         if (vr == -6) {
-            LOG("local PSK mismatch with MCU - re-sync");
+            fp_dbg("local PSK mismatch with MCU - re-sync");
             r = -1;
         } else if (vr != 0) {
-            LOG("PSK verify failed (%d), keeping local PSK", vr);
+            fp_dbg("PSK verify failed (%d), keeping local PSK", vr);
         }
     }
     /* Recovery path (no local store / cache expired): try MCU WB read.
@@ -352,9 +352,9 @@ static int init_mcu(struct goodix_dev *d)
             gx_psk_store_save(d->psk, 32);
     }
     if (r == 0) {
-        LOG("PSK valid, no update needed");
+        fp_dbg("PSK valid, no update needed");
     } else {
-        LOG("PSK invalid (%d), writing new PSK", r);
+        fp_dbg("PSK invalid (%d), writing new PSK", r);
         uint8_t new_psk[32];
         FILE *ur = fopen("/dev/urandom", "rb");
         if (ur) {
@@ -363,7 +363,7 @@ static int init_mcu(struct goodix_dev *d)
             if (got == 32) {
                 r = gx_psk_write_to_mcu(d, new_psk);
                 if (r == 0) {
-                    LOG("PSK written, persist + verify");
+                    fp_dbg("PSK written, persist + verify");
                     gx_psk_store_save(new_psk, 32);
                     /* don't re-read: local store already holds the PSK;
                      * verify via MCU hash (0xBB020003) instead. */
@@ -373,7 +373,7 @@ static int init_mcu(struct goodix_dev *d)
                     r = 0;
                     gx_psk_verify_mcu_hash(d);
                 } else {
-                    LOG("PSK write failed (%d)", r);
+                    fp_warn("PSK write failed (%d)", r);
                 }
             }
         }
@@ -393,10 +393,10 @@ static int init_fpsensor(struct goodix_dev *d)
     int r;
 
     /* --- 复位传感器进入 Idle --- */
-    LOG("SetIdle (ResetSensor)");
+    fp_dbg("SetIdle (ResetSensor)");
     r = gx_dev_reset(d);
     if (r < 0) {
-        LOG("switch to idle failed");
+        fp_dbg("switch to idle failed");
         return r;
     }
     usleep(100000);
@@ -413,16 +413,16 @@ static int init_fpsensor(struct goodix_dev *d)
         if (r == 0 && rl >= 3) {
             /* chipid = Dst[1] | Dst[2]<<8 */
             chipid = (uint16_t)(rsp[1] | (rsp[2] << 8));
-            LOG("Get Chip ID: 0x%04x", chipid);
+            fp_dbg("Get Chip ID: 0x%04x", chipid);
             break;
         }
-        LOG("read chipid failed, try again, reset sensor");
+        fp_dbg("read chipid failed, try again, reset sensor");
         gx_dev_reset(d);
         usleep(100000);
     }
     d->chipid = chipid;
     if (chipid == 0) {
-        LOG("Get Chip ID Failed");
+        fp_dbg("Get Chip ID Failed");
         return -1;
     }
 
@@ -431,7 +431,7 @@ static int init_fpsensor(struct goodix_dev *d)
      * 实现里走 "wrong senseor type kept" 并视为初始化失败，我们也失败。 */
     const struct gf_sensor_info *si = gf_sensor_by_chipid(chipid);
     if (!si) {
-        LOG("unknown chipid 0x%04x - no sensor config, init fails",
+        fp_warn("unknown chipid 0x%04x - no sensor config, init fails",
             chipid);
         return -1;
     }
@@ -439,7 +439,7 @@ static int init_fpsensor(struct goodix_dev *d)
     d->img_w = si->w;
     d->img_h = si->h;
     d->img_size = (uint16_t)(si->w * si->h * 2);
-    LOG("sensor type %d, %ux%u, frame %u bytes",
+    fp_dbg("sensor type %d, %ux%u, frame %u bytes",
         si->type, si->w, si->h, d->img_size);
 
     /* --- OTP：读 OTP -> OTP 解析 -> FDT 初始化 -> 配置下发 ---
@@ -448,7 +448,7 @@ static int init_fpsensor(struct goodix_dev *d)
      * FDT 阈值/曝光全是通用默认值，手指检测不触发。 */
     r = cmd_read_otp(d, otp, sizeof(otp));
     if (r == 0) {
-        LOG("Success to get OTP data (%d bytes)", (int)d->otp_len);
+        fp_dbg("Success to get OTP data (%d bytes)", (int)d->otp_len);
         memcpy(d->otp, otp, sizeof(otp));   /* goodix.dat 的绑定凭据 */
         /* 基线存在性检查：加载 FDT 基线（CRC+OTP 校验） */
         gx_base_load(d);
@@ -458,16 +458,16 @@ static int init_fpsensor(struct goodix_dev *d)
             memcpy(cfg, si->config, sizeof(cfg));
             d->fdt_delta = 21;              /* 参考实现默认值 */
             if (gx_otp_patch_config(d, cfg, &d->fdt_delta))
-                LOG("OTP parsed, config patched (fdt_delta=%u)",
+                fp_dbg("OTP parsed, config patched (fdt_delta=%u)",
                     d->fdt_delta);
-            LOG("OTP data valid, download config");
+            fp_dbg("OTP data valid, download config");
             /* 配置下发 224B：发送补丁后的配置 */
             r = cmd_download_config(d, cfg, sizeof(cfg));
         }
         d->have_config = (r == 0);
-        LOG("download config %s", d->have_config ? "ok" : "failed");
+        fp_dbg("download config %s", d->have_config ? "ok" : "failed");
     } else {
-        LOG("fail to get OTP data, reset sensor");
+        fp_dbg("fail to get OTP data, reset sensor");
         gx_dev_reset(d);
     }
 
@@ -489,7 +489,7 @@ static int device_init(struct goodix_dev *d)
 
     r = init_fpsensor(d);
     if (r < 0) {
-        LOG("fail to init FP");
+        fp_dbg("fail to init FP");
         return r;
     }
 
@@ -516,11 +516,11 @@ static int gx_transport_reopen(struct goodix_dev *d, int max_ms)
         usleep(200000);
         waited += 200;
         if (gx_transport_open(d) == 0) {
-            LOG("device re-enumerated after %d ms, reopened", waited);
+            fp_dbg("device re-enumerated after %d ms, reopened", waited);
             return 0;
         }
     }
-    LOG("device did not re-enumerate within %d ms", max_ms);
+    fp_warn("device did not re-enumerate within %d ms", max_ms);
     return -1;
 }
 
@@ -528,18 +528,17 @@ int gx_device_init(struct goodix_dev *d)
 {
     int r;
 
-    LOG("=== device init %04x:%04x ===", d->vid, d->pid);
 
     for (int try = 0; try < RETRY_COUNT; try++) {
         if (gx_stop_requested(d)) {
-            LOG("device init cancelled");
+            fp_dbg("device init cancelled");
             return -4;
         }
         /* evk 唤醒 L3 的 reopen 失败会把传输层关掉（usb_devh=NULL）；
          * 下次重试前先重新打开，避免带着空句柄继续跑（见 transport.c
          * 的 NULL 防护，这里是主动恢复）。 */
         if (!d->usb_devh && gx_transport_open(d) != 0) {
-            LOG("device gone, cannot reopen transport");
+            fp_dbg("device gone, cannot reopen transport");
             return -1;
         }
         r = device_init(d);
@@ -548,10 +547,10 @@ int gx_device_init(struct goodix_dev *d)
         if (r == FW_SOFT_RESET) {
             /* 固件更新后 MCU 重启，参考实现会停止初始化。
              * USB 设备将重新枚举，必须重新打开。 */
-            LOG("soft reset marker, waiting for MCU reboot + re-enum...");
+            fp_dbg("soft reset marker, waiting for MCU reboot + re-enum...");
             usleep(1000000);
             if (gx_transport_reopen(d, 8000) < 0) {
-                LOG("Init Device Failed (no device after MCU reset)");
+                fp_warn("Init Device Failed (no device after MCU reset)");
                 return -1;
             }
             /* device state is fresh after re-open */
@@ -561,15 +560,14 @@ int gx_device_init(struct goodix_dev *d)
             d->besd = 0;
             continue;
         }
-        LOG("device init try %d failed (%d)", try + 1, r);
+        fp_dbg("device init try %d failed (%d)", try + 1, r);
         usleep(300000);
     }
     if (r != 0) {
-        LOG("Init Device Failed");
+        fp_warn("Init Device Failed");
         return r;
     }
 
-    LOG("Init Device Success");
 
     /* --- TLS 握手（仅当存在 PSK 时）---
      * gx_tls_server_init: mbedtls 上下文建立
@@ -582,10 +580,10 @@ int gx_device_init(struct goodix_dev *d)
         if (r == 0) {
             r = gx_tls_handshake(d);
         } else {
-            LOG("TLS server init failed (%d)", r);
+            fp_warn("TLS server init failed (%d)", r);
         }
     } else if (d->have_psk) {
-        LOG("TLS skipped (GOODIX_NO_TLS) - testing plaintext capture");
+        fp_dbg("TLS skipped (GOODIX_NO_TLS) - testing plaintext capture");
     }
 
     /* --- "Init: update all base..."（TLS 握手之后）---
@@ -596,23 +594,22 @@ int gx_device_init(struct goodix_dev *d)
      * 这两步是首次采集的前提。（此时传感器上不能有手指——参考实现
      * 同样假设。） */
     if (d->fp_inited && !d->base_valid) {
-        LOG("no FDT base, sampling via FDT-manual");
+        fp_dbg("no FDT base, sampling via FDT-manual");
         if (gx_fdt_sample_base(d) == 0) {
             gx_base_save(d);
         } else {
-            LOG("FDT base sampling failed - capture falls back to "
+            fp_warn("FDT base sampling failed - capture falls back to "
                 "default-config arm");
         }
     }
     if (d->fp_inited && !d->img_base_valid) {
-        LOG("no image base, capturing no-finger frame");
+        fp_dbg("no image base, capturing no-finger frame");
         if (gx_capture_base_image(d) == 0) {
             gx_base_save(d);
         } else {
-            LOG("image base capture failed - finger check disabled");
+            fp_warn("image base capture failed - finger check disabled");
         }
     }
 
-    LOG("=== device init complete ===");
     return 0;
 }

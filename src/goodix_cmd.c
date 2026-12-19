@@ -119,17 +119,17 @@ int gx_mcu_read(struct goodix_dev *d, uint32_t data_type, uint8_t *out, uint16_t
         rl = sizeof(rsp);
         r = gx_send_cmd_wait(d, GF_CMD_MCU_READ, data, 8, rsp, &rl, 1500);
         if (r < 0) {
-            LOG("gx_mcu_read try %d failed (%d)", try_i + 1, r);
+            fp_dbg("gx_mcu_read try %d failed (%d)", try_i + 1, r);
             usleep(200000);
             continue;
         }
         if (rl < 1) {
-            LOG("gx_mcu_read empty response");
+            fp_dbg("gx_mcu_read empty response");
             usleep(200000);
             continue;
         }
         if (rsp[0] != 0) {
-            LOG("gx_mcu_read(0x%08X): MCU status 0x%02x (1=no data)",
+            fp_dbg("gx_mcu_read(0x%08X): MCU status 0x%02x (1=no data)",
                 data_type, rsp[0]);
             return -5;
         }
@@ -161,12 +161,12 @@ int gx_mcu_write(struct goodix_dev *d, const uint8_t *data, uint16_t len)
         r = gx_send_cmd_wait(d, GF_CMD_MCU_WRITE, data, len, rsp, &rl, 3000);
         if (r == 0) {
             if (rl < 1 || rsp[0] != 0) {
-                LOG("MCU rejected PSK write (status 0x%02x)", rl >= 1 ? rsp[0] : 0);
+                fp_dbg("MCU rejected PSK write (status 0x%02x)", rl >= 1 ? rsp[0] : 0);
                 return -5;
             }
             return 0;
         }
-        LOG("gx_mcu_write try %d failed (%d), retrying", try_i + 1, r);
+        fp_dbg("gx_mcu_write try %d failed (%d), retrying", try_i + 1, r);
         usleep(200000);
     }
     return r;

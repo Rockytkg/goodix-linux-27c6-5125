@@ -1871,7 +1871,7 @@ fp_device_open_sync (FpDevice     *device,
 
   fp_device_open (device, cancellable, async_result_ready, &task);
   while (!task)
-    g_main_context_iteration (NULL, TRUE);
+    g_main_context_iteration (g_main_context_get_thread_default (), TRUE);
 
   return fp_device_open_finish (device, task, error);
 }
@@ -1897,7 +1897,7 @@ fp_device_close_sync (FpDevice     *device,
 
   fp_device_close (device, cancellable, async_result_ready, &task);
   while (!task)
-    g_main_context_iteration (NULL, TRUE);
+    g_main_context_iteration (g_main_context_get_thread_default (), TRUE);
 
   return fp_device_close_finish (device, task, error);
 }
@@ -1933,7 +1933,7 @@ fp_device_enroll_sync (FpDevice        *device,
                     progress_cb, progress_data, NULL,
                     async_result_ready, &task);
   while (!task)
-    g_main_context_iteration (NULL, TRUE);
+    g_main_context_iteration (g_main_context_get_thread_default (), TRUE);
 
   return fp_device_enroll_finish (device, task, error);
 }
@@ -1973,7 +1973,7 @@ fp_device_verify_sync (FpDevice     *device,
                     match_cb, match_data, NULL,
                     async_result_ready, &task);
   while (!task)
-    g_main_context_iteration (NULL, TRUE);
+    g_main_context_iteration (g_main_context_get_thread_default (), TRUE);
 
   return fp_device_verify_finish (device, task, match, print, error);
 }
@@ -2013,7 +2013,7 @@ fp_device_identify_sync (FpDevice     *device,
                       match_cb, match_data, NULL,
                       async_result_ready, &task);
   while (!task)
-    g_main_context_iteration (NULL, TRUE);
+    g_main_context_iteration (g_main_context_get_thread_default (), TRUE);
 
   return fp_device_identify_finish (device, task, match, print, error);
 }
@@ -2045,7 +2045,7 @@ fp_device_capture_sync (FpDevice     *device,
                      cancellable,
                      async_result_ready, &task);
   while (!task)
-    g_main_context_iteration (NULL, TRUE);
+    g_main_context_iteration (g_main_context_get_thread_default (), TRUE);
 
   return fp_device_capture_finish (device, task, error);
 }
@@ -2076,7 +2076,7 @@ fp_device_delete_print_sync (FpDevice     *device,
                           cancellable,
                           async_result_ready, &task);
   while (!task)
-    g_main_context_iteration (NULL, TRUE);
+    g_main_context_iteration (g_main_context_get_thread_default (), TRUE);
 
   return fp_device_delete_print_finish (device, task, error);
 }
@@ -2104,7 +2104,7 @@ fp_device_list_prints_sync (FpDevice     *device,
                          NULL,
                          async_result_ready, &task);
   while (!task)
-    g_main_context_iteration (NULL, TRUE);
+    g_main_context_iteration (g_main_context_get_thread_default (), TRUE);
 
   return fp_device_list_prints_finish (device, task, error);
 }
@@ -2133,7 +2133,7 @@ fp_device_clear_storage_sync (FpDevice     *device,
                            cancellable,
                            async_result_ready, &task);
   while (!task)
-    g_main_context_iteration (NULL, TRUE);
+    g_main_context_iteration (g_main_context_get_thread_default (), TRUE);
 
   return fp_device_clear_storage_finish (device, task, error);
 }
@@ -2159,7 +2159,7 @@ fp_device_suspend_sync (FpDevice     *device,
 
   fp_device_suspend (device, cancellable, async_result_ready, &task);
   while (!task)
-    g_main_context_iteration (NULL, TRUE);
+    g_main_context_iteration (g_main_context_get_thread_default (), TRUE);
 
   return fp_device_suspend_finish (device, task, error);
 }
@@ -2185,7 +2185,7 @@ fp_device_resume_sync (FpDevice     *device,
 
   fp_device_resume (device, cancellable, async_result_ready, &task);
   while (!task)
-    g_main_context_iteration (NULL, TRUE);
+    g_main_context_iteration (g_main_context_get_thread_default (), TRUE);
 
   return fp_device_resume_finish (device, task, error);
 }

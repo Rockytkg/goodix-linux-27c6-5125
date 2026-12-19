@@ -18,12 +18,9 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <stdbool.h>
-#include <stdio.h>
 
-extern int gx_debug;  /* USB 十六进制转储开关（GOODIX_DEBUG=1） */
-
-/* 共享日志宏（所有模块） */
-#define LOG(fmt, ...) fprintf(stderr, "[goodix] " fmt "\n", ##__VA_ARGS__)
+#define FP_COMPONENT "goodixgf"
+#include "core/fpi-log.h"
 
 /* 固件更新“MCU 软复位、停止初始化”标记（0xFFDFFFF3） */
 #define FW_SOFT_RESET (-2097165)

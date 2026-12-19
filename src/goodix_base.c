@@ -112,7 +112,7 @@ int gx_fdt_base_check(const uint8_t raw[12])
         uint16_t v = (uint16_t)(raw[i] | (raw[i + 1] << 8));
         uint8_t b = (uint8_t)(v >> 1);
         if (b == 0 || b == 0xFF) {
-            LOG("fdt base invalid (word%d = 0x%04x)", i / 2, v);
+            fp_dbg("fdt base invalid (word%d = 0x%04x)", i / 2, v);
             return 0;
         }
     }
@@ -132,7 +132,7 @@ int gx_fdt_learn_down_base(struct goodix_dev *d, const uint8_t raw[12])
         d->fdt_down_base[i + 1] = (uint8_t)(w >> 8);
     }
     d->base_dirty = true;
-    LOG("learned fdt-down base from device IRQ");
+    fp_dbg("learned fdt-down base from device IRQ");
     return 0;
 }
 
@@ -158,7 +158,7 @@ int gx_fdt_learn_up_base(struct goodix_dev *d, const uint8_t raw[12],
         d->fdt_up_base[2 * i + 1] = (uint8_t)(w >> 8);
     }
     d->base_dirty = true;
-    LOG("learned fdt-up base from device IRQ (touchflag 0x%x, delta %u)",
+    fp_dbg("learned fdt-up base from device IRQ (touchflag 0x%x, delta %u)",
         touchflag, delta);
     return 0;
 }
@@ -183,7 +183,7 @@ int gx_base_load(struct goodix_dev *d)
     int extra = fgetc(f) != EOF || ferror(f);
     fclose(f);
     if (extra || got != want) {
-        LOG("base file %s size mismatch (%u, want %u), ignored",
+        fp_dbg("base file %s size mismatch (%u, want %u), ignored",
             path, (unsigned)got, (unsigned)want);
         return -2;
     }
@@ -191,12 +191,12 @@ int gx_base_load(struct goodix_dev *d)
                         ((uint32_t)buf[got - 2] << 16) | ((uint32_t)buf[got - 1] << 24);
     uint32_t crc_calc = gx_crc32_mpeg2(buf, got - 4, 0xFFFFFFFFu);
     if (crc_file != crc_calc) {
-        LOG("base file CRC mismatch (file 0x%08x calc 0x%08x), ignored",
+        fp_dbg("base file CRC mismatch (file 0x%08x calc 0x%08x), ignored",
             crc_file, crc_calc);
         return -3;
     }
     if (memcmp(buf, d->otp, d->otp_len) != 0) {
-        LOG("base file OTP mismatch (different device?), ignored");
+        fp_dbg("base file OTP mismatch (different device?), ignored");
         return -4;
     }
     memcpy(d->fdt_down_base, buf + d->otp_len, BASE_FDT_LEN);
@@ -207,7 +207,7 @@ int gx_base_load(struct goodix_dev *d)
     for (int i = 0; i < BASE_FDT_LEN; i += 2) {
         uint8_t hi = d->fdt_down_base[i + 1];
         if (hi == 0 || hi == 0xFF) {
-            LOG("base file FDT table invalid (word%d hi=0x%02x), ignored",
+            fp_dbg("base file FDT table invalid (word%d hi=0x%02x), ignored",
                 i / 2, hi);
             return -5;
         }
@@ -232,7 +232,7 @@ int gx_base_load(struct goodix_dev *d)
     }
     /* （FDT 表合法性检查已在上方完成） */
     d->base_valid = true;
-    LOG("FDT base loaded from %s (CRC+OTP ok%s)", path,
+    fp_dbg("FDT base loaded from %s (CRC+OTP ok%s)", path,
         d->img_base_valid ? ", imagebase ok" : "");
     return 0;
 }
@@ -263,11 +263,11 @@ int gx_base_save(struct goodix_dev *d)
     buf[total - 1] = (uint8_t)(crc >> 24);
 
     if (gx_state_write(path, buf, total)) {
-        LOG("base store failed");
+        fp_warn("base store failed");
         return -3;
     }
     d->base_dirty = false;
-    LOG("FDT base stored to %s (%u B) - goodix.dat equivalent",
+    fp_dbg("FDT base stored to %s (%u B) - goodix.dat equivalent",
         path, (unsigned)total);
     return 0;
 }

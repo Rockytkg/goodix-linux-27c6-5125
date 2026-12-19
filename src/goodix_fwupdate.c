@@ -55,7 +55,7 @@ static int fw_send_slice(struct goodix_dev *d, const uint8_t *fw,
     memcpy(payload + 8, fw + offset, len);
     r = gx_send_cmd_wait(d, GF_CMD_FW_SLICE, payload, (uint16_t)(8 + len), rsp, &rl, 2000);
     if (r < 0)
-        LOG("slice @0x%x (%u B) failed: %d", offset, len, r);
+        fp_dbg("slice @0x%x (%u B) failed: %d", offset, len, r);
     return r;
 }
 
@@ -74,12 +74,12 @@ static int fw_finish(struct goodix_dev *d, uint32_t len, uint32_t crc,
     memcpy(payload + 8, &crc, 4);
     r = gx_send_cmd_wait(d, GF_CMD_FW_FINISH, payload, 12, rsp, &rl, 2000);
     if (r < 0) {
-        LOG("firmware finish cmd failed: %d", r);
+        fp_dbg("firmware finish cmd failed: %d", r);
         return r;
     }
     if (status)
         *status = (rl > 0) ? rsp[0] : 0;
-    LOG("firmware finish response: data[0]=0x%02x", status ? *status : 0);
+    fp_dbg("firmware finish response: data[0]=0x%02x", status ? *status : 0);
     return r;
 }
 
@@ -91,13 +91,13 @@ static int fw_update_core(struct goodix_dev *d, const uint8_t *fw, uint32_t tota
     uint32_t crc;
     int r;
 
-    LOG("firmware download: %u bytes, %u frames", total, frames);
+    fp_dbg("firmware download: %u bytes, %u frames", total, frames);
 
     /* 内嵌固件完整性预检：GF_FW_CRC 与运行时计算的 CRC-32/MPEG-2 不符
      * （镜像损坏 / 生成脚本出错）时直接拒绝，避免把坏固件刷进 MCU。 */
     crc = gx_crc32_mpeg2(fw, total, 0xFFFFFFFFu);
     if (crc != GF_FW_CRC) {
-        LOG("embedded firmware CRC mismatch (calc 0x%08X, expected 0x%08X) - "
+        fp_warn("embedded firmware CRC mismatch (calc 0x%08X, expected 0x%08X) - "
             "refusing to flash", crc, GF_FW_CRC);
         return -6;
     }
@@ -111,7 +111,7 @@ static int fw_update_core(struct goodix_dev *d, const uint8_t *fw, uint32_t tota
     }
 
     crc = gx_crc32_mpeg2(fw, total, 0xFFFFFFFFu);
-    LOG("firmware CRC32: 0x%08X (non-reflected)", crc);
+    fp_dbg("firmware CRC32: 0x%08X (non-reflected)", crc);
 
     uint8_t status = 0;
     r = fw_finish(d, total, crc, &status);
@@ -121,18 +121,18 @@ static int fw_update_core(struct goodix_dev *d, const uint8_t *fw, uint32_t tota
     /* MCU 必须已校验 CRC+len（响应 data[0] != 0）。
      * 若未校验通过 -> "check firmware failed"，返回 0。 */
     if (status == 0) {
-        LOG("MCU rejected firmware (CRC/LEN check failed, data[0]=0x00)");
+        fp_warn("MCU rejected firmware (CRC/LEN check failed, data[0]=0x00)");
         return 0;
     }
-    LOG("firmware verified by MCU (data[0]=0x%02x)", status);
+    fp_dbg("firmware verified by MCU (data[0]=0x%02x)", status);
 
     /* 硬复位 MCU 以运行 APP：0xA2 {2,20}，只发不等。
      * 否则 MCU 会一直停留在 IAP 并持续上报 IAP。 */
-    LOG("firmware OK, hard-reset MCU to APP (0xA2 {2,20})");
+    fp_dbg("firmware OK, hard-reset MCU to APP (0xA2 {2,20})");
     uint8_t reset[2] = { 2, 20 };
     gx_send_cmd(d, 0xA2, reset, 2, 100);
     usleep(1000000);   /* MCU flash-verify + reboot into APP */
-    LOG("firmware download complete, MCU reset to APP");
+    fp_dbg("firmware download complete, MCU reset to APP");
     return FW_SOFT_RESET;
 }
 
@@ -162,18 +162,18 @@ static int fw_update_master(struct goodix_dev *d, uint8_t now_version[64])
 
     /* 1. MCU 不在 IAP 时比较版本 */
     if (!strstr(ver, "IAP")) {
-        LOG("MCU not in IAP (%.32s), compare version", ver);
+        fp_dbg("MCU not in IAP (%.32s), compare version", ver);
         if (strncmp(ver, GF_FW_VERSION, strlen(GF_FW_VERSION)) == 0) {
-            LOG("same version, no firmware update needed");
+            fp_dbg("same version, no firmware update needed");
             return 1;
         }
 #if !GX_HAVE_BUNDLED_FW
-        LOG("firmware %.32s differs from the tested %s; this build bundles "
+        fp_warn("firmware %.32s differs from the tested %s; this build bundles "
             "no firmware and never flashes - continuing with the installed one",
             ver, GF_FW_VERSION);
         return 1;
 #else
-        LOG("version differs, Clear App first");
+        fp_dbg("version differs, Clear App first");
         /* 0xA4 清除 APP 区；gx_send_cmd_wait 成功返回 0（此前这里
          * "r > 0" 分支永远不可达，属于死代码——清除后 MCU 重启进入
          * IAP，下面统一走"重读版本 -> 在 IAP 则下载"路径）。 */
@@ -189,16 +189,16 @@ static int fw_update_master(struct goodix_dev *d, uint8_t now_version[64])
     /* 2. 现在必须处于 IAP */
     if (strstr(ver, "IAP")) {
 #if GX_HAVE_BUNDLED_FW
-        LOG("MCU in IAP, downloading firmware");
+        fp_dbg("MCU in IAP, downloading firmware");
         return fw_update_core(d, gf_fw, GF_FW_LEN);
 #else
-        LOG("MCU is in IAP (no application firmware) and this build bundles "
+        fp_warn("MCU is in IAP (no application firmware) and this build bundles "
             "no firmware: restore it with the vendor Windows driver");
         return 0;
 #endif
     }
 
-    LOG("Fail to clear APP, MCU still not in IAP");
+    fp_warn("Fail to clear APP, MCU still not in IAP");
     return 0;
 }
 

@@ -79,12 +79,12 @@ static int gf_modify_config(uint8_t *cfg, uint16_t reg, uint16_t val,
             cfg[off + i + 2] = (uint8_t)val;
             cfg[off + i + 3] = (uint8_t)(val >> 8);
         }
-        LOG("config patch: reg 0x%04x -> 0x%04x (section %d mode %d)",
+        fp_dbg("config patch: reg 0x%04x -> 0x%04x (section %d mode %d)",
             reg, val, section, mode);
         gf_config_fix_checksum(cfg);
         return 1;
     }
-    LOG("config patch: reg 0x%04x not found in section %d", reg, section);
+    fp_dbg("config patch: reg 0x%04x not found in section %d", reg, section);
     return 0;
 }
 
@@ -118,7 +118,7 @@ static void gf_otp_crc_groups(const uint8_t *otp, int *cp_ok, int *ft_ok,
     memcpy(buf + 25, otp + 54, 2);
     *mt_ok = (gf_crc8(buf, 27) == otp[63]);
 
-    LOG("OTP CRC: cp=%d ft=%d mt=%d", *cp_ok, *ft_ok, *mt_ok);
+    fp_dbg("OTP CRC: cp=%d ft=%d mt=%d", *cp_ok, *ft_ok, *mt_ok);
 }
 
 /* ---------------- OTP DAC 提取 ----------------
@@ -152,7 +152,7 @@ static int gf_otp_dac_extract(const uint8_t *otp, int ft_grp, int mt_grp,
         if (otp[46 + i] == otp[50 + i] && otp[50 + i])
             same++;
     if (same < 3) {
-        LOG("OTP ft/mt dac match num check failed (%d)", same);
+        fp_dbg("OTP ft/mt dac match num check failed (%d)", same);
         return 0;
     }
     if (same == 4) {
@@ -189,7 +189,7 @@ int gx_otp_patch_config(struct goodix_dev *d, uint8_t *cfg, uint8_t *delta_out)
     d->fdt_tcode = 128;              /* 默认 tcode 初值 */
 
     if (d->otp_len < 64) {
-        LOG("OTP too short (%u), skip config patch", d->otp_len);
+        fp_warn("OTP too short (%u), skip config patch", d->otp_len);
         return 0;
     }
 
@@ -197,10 +197,10 @@ int gx_otp_patch_config(struct goodix_dev *d, uint8_t *cfg, uint8_t *delta_out)
     (void)cp_ok;
 
     if (!gf_otp_dac_extract(otp, ft_ok, mt_ok, dac)) {
-        LOG("OTP DAC check failed - keep static config");
+        fp_warn("OTP DAC check failed - keep static config");
         return 0;
     }
-    LOG("OTP dac 0x%02x 0x%02x 0x%02x 0x%02x", dac[0], dac[1], dac[2], dac[3]);
+    fp_dbg("OTP dac 0x%02x 0x%02x 0x%02x 0x%02x", dac[0], dac[1], dac[2], dac[3]);
 
     /* DAC -> 曝光寄存器（section 0 全写） */
     gf_modify_config(cfg, 0x220, (uint16_t)((16 * dac[0]) | 8), 0, 0);
@@ -216,7 +216,7 @@ int gx_otp_patch_config(struct goodix_dev *d, uint8_t *cfg, uint8_t *delta_out)
     else if (otp[42] && otp[45] == otp[42])
         tcode_diff = otp[42];
     else
-        LOG("wrong OTP tcode_diff - keep static tcode/delta");
+        fp_dbg("wrong OTP tcode_diff - keep static tcode/delta");
 
     if (tcode_diff) {
         tcode = (uint16_t)(16 * (((tcode_diff >> 4) & 0xF) + 1) + 64);
@@ -226,7 +226,7 @@ int gx_otp_patch_config(struct goodix_dev *d, uint8_t *cfg, uint8_t *delta_out)
                            / tcode / 3) >> 4);
         *delta_out = delta;
         gf_modify_config(cfg, 0x82, (uint16_t)(delta << 8), 2, 2);
-        LOG("OTP tcode %u, fdt delta %u", tcode, delta);
+        fp_dbg("OTP tcode %u, fdt delta %u", tcode, delta);
     }
     d->fdt_tcode = tcode;   /* 判别阈值 T=tcode*delta/8 要用 */
 
@@ -241,7 +241,7 @@ int gx_otp_patch_config(struct goodix_dev *d, uint8_t *cfg, uint8_t *delta_out)
             off = (b >> 4) & 3;
         else
             off = 0;
-        LOG("fdtOffset: 0x%x", off);
+        fp_dbg("fdtOffset: 0x%x", off);
         if (off)
             gf_modify_config(cfg, 0x56, (uint16_t)(off + 4), 2, 1);
     }

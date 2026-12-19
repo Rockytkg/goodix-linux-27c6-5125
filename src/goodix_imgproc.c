@@ -23,6 +23,7 @@
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
@@ -388,30 +389,61 @@ static int cmp_float(const void *a, const void *b)
     return (x > y) - (x < y);
 }
 
-/* numpy.percentile（linear）于已排序数组 */
-static float pct_sorted(const float *v, uint32_t n, float q)
+/* 三路划分保留重复值区间，极端输入回退到排序。 */
+static float select_rank(float *v, uint32_t n, uint32_t k)
+{
+    uint32_t left = 0, right = n;
+    for (unsigned depth = 0; right - left > 16 && depth < 32; depth++) {
+        float pivot = v[left + (right - left) / 2];
+        uint32_t low = left, high = right, i = left;
+        while (i < high) {
+            float x = v[i];
+            if (x < pivot) {
+                v[i++] = v[low];
+                v[low++] = x;
+            } else if (x > pivot) {
+                v[i] = v[--high];
+                v[high] = x;
+            } else {
+                i++;
+            }
+        }
+        if (k < low)
+            right = low;
+        else if (k >= high)
+            left = high;
+        else
+            return pivot;
+    }
+    qsort(v + left, right - left, sizeof(*v), cmp_float);
+    return v[k];
+}
+
+static float percentile(float *v, uint32_t n, uint8_t q)
 {
     float pos = (float)(n - 1) * q / 100.0f;
     uint32_t i = (uint32_t)pos;
-    float fr = pos - (float)i;
-    if (i + 1 >= n)
-        return v[n - 1];
-    return v[i] + fr * (v[i + 1] - v[i]);
+    float a = select_rank(v, n, i);
+    if (pos == i || i + 1 >= n)
+        return a;
+    float b = select_rank(v + i + 1, n - i - 1, 0);
+    return a + (pos - i) * (b - a);
 }
 
 /* 百分位拉伸到 0..255（截断取整，同 numpy astype(uint8)） */
 static int ridge_stretch(const float *src, uint8_t *out8, uint32_t npix,
                          uint8_t pct_lo, uint8_t pct_hi)
 {
+    if (!npix || pct_lo > pct_hi || pct_hi > 100)
+        return -1;
     float *s = malloc(npix * sizeof(float));
     float lo, hi, sc;
 
     if (!s)
         return -1;
     memcpy(s, src, npix * sizeof(float));
-    qsort(s, npix, sizeof(float), cmp_float);
-    lo = pct_sorted(s, npix, pct_lo);
-    hi = pct_sorted(s, npix, pct_hi);
+    lo = percentile(s, npix, pct_lo);
+    hi = percentile(s, npix, pct_hi);
     free(s);
     if (hi - lo < 1e-3f)
         hi = lo + 1e-3f;
@@ -626,7 +658,7 @@ static void dump_pgm_u8(const char *stage, uint32_t seq,
     fprintf(f, "P5\n%u %u\n255\n", w, h);
     fwrite(px, 1, (size_t)w * h, f);
     fclose(f);
-    LOG("imgproc: dumped %s -> %s", stage, path);
+    fp_dbg("imgproc: dumped %s -> %s", stage, path);
 }
 
 static void dump_pgm16(const char *stage, uint32_t seq,
@@ -685,7 +717,7 @@ void gx_imgproc_dump16(const struct goodix_dev *d, const char *stage,
         return;
     begin_dump();
     dump_pgm16raw(stage, imgproc_seq, d->img_w, d->img_h, img16);
-    LOG("imgproc: dumped %s (seq %u)", stage, imgproc_seq);
+    fp_dbg("imgproc: dumped %s (seq %u)", stage, imgproc_seq);
 }
 
 /* ---- 公共入口 ---- */
@@ -723,7 +755,7 @@ int gx_imgproc_to8bit(const struct goodix_dev *d,
         if (d->img_fresh_valid)
             dump_pgm16raw("fresh16", imgproc_seq, w, h, d->img_fresh);
         if (gx_imgproc_signal(d, p, img16, &sig) == 0)
-            LOG("imgproc: seq %u signal dc=%.0f ridge=%.1f (%s base)",
+            fp_dbg("imgproc: seq %u signal dc=%.0f ridge=%.1f (%s base)",
                 imgproc_seq, sig.dc, sig.ridge,
                 p->fresh_base && d->img_fresh_valid ? "fresh" : "stored");
     }

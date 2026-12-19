@@ -578,7 +578,7 @@ fp_context_enumerate (FpContext *context)
    */
   dispatched = TRUE;
   while (priv->pending_devices || dispatched)
-    dispatched = g_main_context_iteration (NULL, !!priv->pending_devices);
+    dispatched = g_main_context_iteration (g_main_context_get_thread_default (), !!priv->pending_devices);
 }
 
 /**

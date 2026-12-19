@@ -19,8 +19,6 @@
 #include <unistd.h>        /* usleep（gx_usb_reset 复位后等待） */
 #include "goodix.h"
 
-int gx_debug = 0;   /* set via GOODIX_DEBUG=1 */
-
 #define GF_IFACE_COMM   0   /* CDC comm (interrupt EP 0x82) */
 
 /* CDC class requests */
@@ -34,11 +32,11 @@ static int claim_iface(libusb_device_handle *h, int iface)
     int r = libusb_kernel_driver_active(h, iface);
     if (r == 1) {
         if (libusb_detach_kernel_driver(h, iface) < 0)
-            LOG("detach kernel driver iface %d failed", iface);
+            fp_dbg("detach kernel driver iface %d failed", iface);
     }
     r = libusb_claim_interface(h, iface);
     if (r < 0)
-        LOG("claim iface %d failed: %s", iface, libusb_error_name(r));
+        fp_dbg("claim iface %d failed: %s", iface, libusb_error_name(r));
     return r;
 }
 
@@ -72,17 +70,17 @@ static int cdc_activate(libusb_device_handle *h, int iface)
     r = libusb_control_transfer(h, 0x21, 0x20, 0, (uint16_t)iface,
                                 coding, sizeof(coding), 1000);
     if (r < 0)
-        LOG("SET_LINE_CODING iface %d: %s", iface, libusb_error_name(r));
+        fp_dbg("SET_LINE_CODING iface %d: %s", iface, libusb_error_name(r));
     else
-        LOG("SET_LINE_CODING ok (%d)", r);
+        fp_dbg("SET_LINE_CODING ok (%d)", r);
 
     /* SET_CONTROL_LINE_STATE: DTR=1 | RTS=1 */
     r = libusb_control_transfer(h, 0x21, 0x22, 0x03, (uint16_t)iface,
                                 NULL, 0, 1000);
     if (r < 0)
-        LOG("SET_CONTROL_LINE_STATE iface %d: %s", iface, libusb_error_name(r));
+        fp_dbg("SET_CONTROL_LINE_STATE iface %d: %s", iface, libusb_error_name(r));
     else
-        LOG("SET_CONTROL_LINE_STATE DTR+RTS ok");
+        fp_dbg("SET_CONTROL_LINE_STATE DTR+RTS ok");
     return r < 0 ? r : 0;
 }
 
@@ -123,7 +121,7 @@ static int discover_endpoints(struct goodix_dev *d)
     if (!d->ep_out)
         d->ep_out = 0x01;
 
-    LOG("endpoints: OUT 0x%02x IN 0x%02x (iface %d)",
+    fp_dbg("endpoints: OUT 0x%02x IN 0x%02x (iface %d)",
         d->ep_out, d->ep_in, GOODIX_IFACE_DATA);
     return 0;
 }
@@ -163,7 +161,7 @@ int gx_transport_open(struct goodix_dev *d)
                     /* Activate device data endpoints (DTR). cdc_acm did
                      * this before we detached it; we must redo it. */
                     cdc_activate(h, GF_IFACE_COMM);
-                    LOG("opened %04x:%04x", GOODIX_VID, d->pid);
+                    fp_dbg("opened %04x:%04x", GOODIX_VID, d->pid);
                     break;
                 }
                 libusb_close(h);
@@ -195,9 +193,9 @@ int gx_usb_reset(struct goodix_dev *d)
         return LIBUSB_ERROR_NO_DEVICE;
     r = libusb_reset_device((libusb_device_handle *)d->usb_devh);
     if (r < 0)
-        LOG("usb reset failed: %s", libusb_error_name(r));
+        fp_dbg("usb reset failed: %s", libusb_error_name(r));
     else {
-        LOG("usb reset done");
+        fp_dbg("usb reset done");
         usleep(200000);   /* 等设备重新枚举稳定 */
         cdc_activate((libusb_device_handle *)d->usb_devh, GF_IFACE_COMM);
     }
@@ -229,14 +227,8 @@ int gx_usb_write(struct goodix_dev *d, const uint8_t *b, size_t n)
     r = libusb_bulk_transfer((libusb_device_handle *)d->usb_devh,
                              d->ep_out ? d->ep_out : 0x01,
                              (uint8_t *)b, (int)n, &x, 1000);
-    if (gx_debug) {
-        fprintf(stderr, "[goodix] TX %zuB: ", n);
-        for (size_t i = 0; i < n && i < 32; i++)
-            fprintf(stderr, "%02X ", b[i]);
-        fprintf(stderr, "\n");
-    }
     if (r < 0)
-        LOG("usb write ep 0x%02x: %s", d->ep_out, libusb_error_name(r));
+        fp_dbg("usb write ep 0x%02x: %s", d->ep_out, libusb_error_name(r));
     return r < 0 ? r : x;
 }
 
@@ -249,13 +241,7 @@ int gx_usb_read(struct goodix_dev *d, uint8_t *b, size_t cap, int tmo)
     r = libusb_bulk_transfer((libusb_device_handle *)d->usb_devh,
                              d->ep_in ? d->ep_in : 0x81,
                              b, (int)cap, &x, tmo);
-    if (gx_debug && r >= 0) {
-        fprintf(stderr, "[goodix] RX %dB: ", x);
-        for (int i = 0; i < x && i < 32; i++)
-            fprintf(stderr, "%02X ", b[i]);
-        fprintf(stderr, "\n");
-    }
     if (r < 0 && r != LIBUSB_ERROR_TIMEOUT)
-        LOG("usb read ep 0x%02x: %s", d->ep_in, libusb_error_name(r));
+        fp_dbg("usb read ep 0x%02x: %s", d->ep_in, libusb_error_name(r));
     return r < 0 ? r : x;
 }

@@ -251,7 +251,7 @@ int gx_psk_write_to_mcu(struct goodix_dev *d, const uint8_t *psk)
 
     r = gx_wb_encrypt(psk, 32, wb, &wb_len);
     if (r < 0) {
-        LOG("WB encrypt failed (%d)", r);
+        fp_dbg("WB encrypt failed (%d)", r);
         return r;
     }
 
@@ -275,10 +275,10 @@ int gx_psk_write_to_mcu(struct goodix_dev *d, const uint8_t *psk)
         tlv[o++] = 0;
     r = gx_mcu_write(d, tlv, (uint16_t)o);
     if (r < 0) {
-        LOG("gx_mcu_write failed (%d)", r);
+        fp_dbg("gx_mcu_write failed (%d)", r);
         return r;
     }
-    LOG("PSK written to MCU (wb %u B, tlv %u B)", wb_len, o);
+    fp_dbg("PSK written to MCU (wb %u B, tlv %u B)", wb_len, o);
     return 0;
 }
 
@@ -292,24 +292,24 @@ int gx_psk_read_from_mcu(struct goodix_dev *d)
 
     r = gx_mcu_read(d, GF_DT_PSK_WB, buf, &bl);   /* 0xBB010003 = WB storage segment */
     if (r < 0) {
-        LOG("gx_mcu_read PSK failed (%d)", r);
+        fp_dbg("gx_mcu_read PSK failed (%d)", r);
         return r;
     }
     /* gx_mcu_read 已剥离状态字节；载荷为
      * [data_type 4B][len 4B][wb 102B]（数据在 8 字节头之后）。跳过头部。 */
     if (bl < 8 + 102) {
-        LOG("PSK read response too short (%u B, want >=110)", bl);
+        fp_dbg("PSK read response too short (%u B, want >=110)", bl);
         return -2;
     }
     memcpy(wb, buf + 8, 102);
     r = gx_wb_decrypt(wb, 102, d->psk, &plen);
     if (r < 0 || plen != 32) {
-        LOG("WB decrypt failed (%d, plen=%u)", r, plen);
+        fp_dbg("WB decrypt failed (%d, plen=%u)", r, plen);
         return -3;
     }
     d->psk_len = 32;
     d->have_psk = true;
-    LOG("PSK recovered from MCU (WB-decrypt ok)");
+    fp_dbg("PSK recovered from MCU (WB-decrypt ok)");
     return 0;
 }
 
@@ -337,10 +337,10 @@ int gx_psk_store_save(const uint8_t *psk, uint32_t len)
     const char *path = psk_store_path();
 
     if (gx_state_write(path, psk, len)) {
-        LOG("PSK store failed");
+        fp_warn("PSK store failed");
         return -1;
     }
-    LOG("PSK stored to %s (0600, %u B) - Goodix_Cache.bin equivalent", path, len);
+    fp_dbg("PSK stored to %s (0600, %u B) - Goodix_Cache.bin equivalent", path, len);
     return 0;
 }
 
@@ -355,7 +355,7 @@ int gx_psk_store_load(uint8_t *psk, uint32_t *len)
     /* 文件比期望长度还多出内容 = 缓存被破坏/篡改：拒绝采用，让调用方
      * 走"读 MCU / 重写"自愈路径。 */
     if (fgetc(f) != EOF || ferror(f)) {
-        LOG("PSK store %s oversized (cap %u), rejected", path, *len);
+        fp_dbg("PSK store %s oversized (cap %u), rejected", path, *len);
         fclose(f);
         return -1;
     }
@@ -363,7 +363,7 @@ int gx_psk_store_load(uint8_t *psk, uint32_t *len)
     if (got < 1)
         return -1;
     *len = (uint32_t)got;
-    LOG("PSK loaded from %s (%u B)", path, *len);
+    fp_dbg("PSK loaded from %s (%u B)", path, *len);
     return 0;
 }
 
@@ -407,19 +407,19 @@ int gx_psk_verify_mcu_hash(struct goodix_dev *d)
     /* read MCU hash (0xBB020003) */
     r = gx_mcu_read(d, GF_DT_PSK_HASH, mcu_buf, &rl);
     if (r < 0) {
-        LOG("read MCU hash failed (%d)", r);
+        fp_dbg("read MCU hash failed (%d)", r);
         return r;
     }
     /* response: [data_type 4B][len 4B][hash 32B] -> 40 bytes, hash @8 */
     if (rl < 40) {
-        LOG("MCU hash response too short (%u B, want 40)", rl);
+        fp_dbg("MCU hash response too short (%u B, want 40)", rl);
         return -4;
     }
     uint32_t dt, ln;
     memcpy(&dt, mcu_buf, 4);
     memcpy(&ln, mcu_buf + 4, 4);
     if (dt != GF_DT_PSK_HASH || ln != 32) {
-        LOG("unexpected MCU hash header dt=0x%08X len=%u", dt, ln);
+        fp_dbg("unexpected MCU hash header dt=0x%08X len=%u", dt, ln);
         return -5;
     }
     const uint8_t *mcu_hash = mcu_buf + 8;
@@ -429,16 +429,8 @@ int gx_psk_verify_mcu_hash(struct goodix_dev *d)
         return r;
 
     if (memcmp(mcu_hash, host_hash, 32) == 0) {
-        LOG("*** MCU hash MATCHES SHA256(WB) - white-box crypto VERIFIED ***");
         return 0;
     }
-    LOG("*** MCU hash MISMATCH - WB crypto wrong! ***");
-    if (gx_debug) {
-        fprintf(stderr, "[goodix] host: ");
-        for (int i = 0; i < 32; i++) fprintf(stderr, "%02X", host_hash[i]);
-        fprintf(stderr, "\n[goodix] mcu : ");
-        for (int i = 0; i < 32; i++) fprintf(stderr, "%02X", mcu_hash[i]);
-        fprintf(stderr, "\n");
-    }
+    fp_dbg("MCU PSK hash mismatch");
     return -6;
 }
