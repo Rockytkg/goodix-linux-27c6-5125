@@ -43,11 +43,13 @@ clean:
 
 .PHONY: check
 check:
-	@set -eu; test_bin=$$(mktemp ./test-imgproc.XXXXXX); \
+	@set -eu; test_bin=$$(mktemp ./test-goodix.XXXXXX); \
 	trap 'rm -f "$$test_bin"' EXIT; \
 	$(CC) $(CFLAGS) -UNDEBUG tools/test_imgproc.c src/goodix_imgproc.c -lm -o "$$test_bin"; \
 	env -u GOODIX_DUMP_IMGPROC "$$test_bin"; \
 	$(CC) $(CFLAGS) -UNDEBUG tools/test_capture.c src/goodix_crc.c -lm -o "$$test_bin"; \
+	"$$test_bin"; \
+	$(CC) $(CFLAGS) -UNDEBUG tools/test_frame.c src/goodix_frame.c -o "$$test_bin"; \
 	"$$test_bin"
 	@for script in install-goodixgf*.sh tools/install-common.sh; do bash -n "$$script" || exit 1; done
 

@@ -321,7 +321,9 @@ static int next_payload(struct goodix_dev *d, uint8_t *out, uint16_t *outlen,
         }
         if (flen < 5)
             continue;
-        if (tls && frame[0] == GF_TYPE_TLS) {
+        if ((frame[0] & 0xF0) == GF_TYPE_TLS) {
+            if (!tls)
+                return -1;
             if (gx_tls_feed(d, &frame[4], (size_t)(flen - 4)) < 0)
                 return -1;
             for (;;) {
@@ -338,7 +340,9 @@ static int next_payload(struct goodix_dev *d, uint8_t *out, uint16_t *outlen,
             }
             continue;
         }
-        /* 明文帧 */
+        /* 明文帧至少包含命令和两字节长度。 */
+        if (flen < 7 || flen - 4 > cap)
+            continue;
         if (gx_debug) {
             fprintf(stderr, "[goodix] capture: frame %uB cmd=0x%02x dlen=%u [",
                     flen, frame[4], frame[5] | (frame[6] << 8));
@@ -346,8 +350,6 @@ static int next_payload(struct goodix_dev *d, uint8_t *out, uint16_t *outlen,
                 fprintf(stderr, "%02X ", frame[i]);
             fprintf(stderr, "]\n");
         }
-        if (flen - 4 > cap)
-            continue;
         memcpy(out, &frame[4], (size_t)(flen - 4));
         *outlen = (uint16_t)(flen - 4);
         return 1;

@@ -28,6 +28,7 @@
  *
  * 传输：按 64 字节块发送，每块补齐到 64 字节。
  */
+#include <time.h>
 #include <stdlib.h>
 #include <string.h>
 #include "goodix.h"
@@ -63,121 +64,92 @@ static int usb_send_chunks(struct goodix_dev *d, const uint8_t *frame, uint16_t 
     return 0;
 }
 
-/* 发送明文命令帧 */
+/* 命令帧与 TLS 共用外层包头。先检查长度，再加上协议开销。 */
+static int send_frame(struct goodix_dev *d, uint8_t type, uint8_t cmd,
+                      const uint8_t *data, uint16_t len)
+{
+    const int plain = type == GF_TYPE_PLAIN;
+    const size_t overhead = plain ? 8 : 4;
+    if (len > MAX_FRAME - overhead || (len && !data))
+        return -1;
+
+    const uint16_t total = len + overhead;
+    const uint16_t payload = total - 4;
+    uint8_t *frame = malloc(total);
+    if (!frame)
+        return -1;
+
+    frame[0] = type;
+    frame[1] = (uint8_t)payload;
+    frame[2] = (uint8_t)(payload >> 8);
+    frame[3] = hdr_cks(type, frame[1], frame[2]);
+    if (plain) {
+        frame[4] = cmd;
+        frame[5] = (uint8_t)(len + 1);
+        frame[6] = (uint8_t)((len + 1) >> 8);
+        frame[total - 1] = data_cks(cmd, data, len);
+    }
+    if (len)
+        memcpy(frame + (plain ? 7 : 4), data, len);
+    int result = usb_send_chunks(d, frame, total);
+    free(frame);
+    return result;
+}
+
 int gx_send_cmd_frame(struct goodix_dev *d, uint8_t cmd,
                       const uint8_t *data, uint16_t datalen)
 {
-    uint8_t *frame;
-    uint16_t total = datalen + 8;        /* hdr4 + payload(datalen+4) */
-    uint16_t paylen = datalen + 4;       /* cmd+len+data+cks */
-    int r;
-
-    if (total > MAX_FRAME)
-        return -1;
-    frame = malloc(total);
-    if (!frame)
-        return -1;
-
-    frame[0] = GF_TYPE_PLAIN;
-    frame[1] = (uint8_t)paylen;
-    frame[2] = (uint8_t)(paylen >> 8);
-    frame[3] = hdr_cks(frame[0], frame[1], frame[2]);
-    frame[4] = cmd;
-    frame[5] = (uint8_t)(datalen + 1);
-    frame[6] = (uint8_t)((datalen + 1) >> 8);
-    if (datalen)
-        memcpy(&frame[7], data, datalen);
-    frame[7 + datalen] = data_cks(cmd, data, datalen);
-
-    r = usb_send_chunks(d, frame, total);
-    free(frame);
-    return r;
+    return send_frame(d, GF_TYPE_PLAIN, cmd, data, datalen);
 }
 
-/* 发送 TLS 帧：[0xB0][rlen][cks][TLS 记录]（无末尾校验和） */
 int gx_send_tls_frame(struct goodix_dev *d, const uint8_t *record, uint16_t rlen)
 {
-    uint8_t *frame;
-    uint16_t total = 4 + rlen;
-    int r;
-
-    if (total > MAX_FRAME)
-        return -1;
-    frame = malloc(total);
-    if (!frame)
-        return -1;
-
-    frame[0] = GF_TYPE_TLS;
-    frame[1] = (uint8_t)rlen;
-    frame[2] = (uint8_t)(rlen >> 8);
-    frame[3] = hdr_cks(frame[0], frame[1], frame[2]);
-    memcpy(&frame[4], record, rlen);
-
-    r = usb_send_chunks(d, frame, total);
-    free(frame);
-    return r;
+    return send_frame(d, GF_TYPE_TLS, 0, record, rlen);
 }
 
-/* 读取一帧（A0/B0/C0），重组 64B 块。
- * 帧头 [1:2] = 载荷长度；总长 = 载荷 + 4。
- * 调用方缓冲区必须 >= MAX_FRAME。 */
+static int64_t monotonic_ms(void)
+{
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts))
+        return -1;
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+/* 首包与续包共用截止时间。调用方提供 MAX_FRAME 字节缓冲。 */
 int gx_read_frame(struct goodix_dev *d, uint8_t *frame, uint16_t *len, int tmo)
 {
     uint8_t buf[64];
-    uint16_t total = 0, paylen = 0;
-    int r;
-    int deadline = tmo > 0 ? tmo : 2000;
-
-    while (deadline > 0) {
-        r = gx_usb_read(d, buf, 64, 100);
-        if (r < 0) {
-            deadline -= 100;
+    size_t used = 0, total = 0;
+    *len = 0;
+    int64_t start = monotonic_ms();
+    if (start < 0)
+        return -1;
+    const int64_t end = start + (tmo > 0 ? tmo : 2000);
+    for (;;) {
+        int64_t now = monotonic_ms();
+        if (now < 0 || now >= end)
+            return -1;
+        int wait = end - now > 100 ? 100 : (int)(end - now);
+        int n = gx_usb_read(d, buf, sizeof(buf), wait);
+        if (n <= 0 || n > (int)sizeof(buf))
             continue;
+        if (!used) {
+            unsigned type = buf[0] >> 4;
+            if (n < 4 || type < 0xA || type > 0xC ||
+                buf[3] != hdr_cks(buf[0], buf[1], buf[2]))
+                continue;
+            total = 4u + (buf[1] | (buf[2] << 8));
+            if (total <= 4 || total > MAX_FRAME)
+                continue;
         }
-        /* 非进展路径同样消耗预算：每次读最多阻塞 100ms。若只对错误路径
-         * 扣减，噪声帧/半包会让本函数实际超时无上界（可远大于 tmo）。 */
-        if (r < 4) {
-            deadline -= 100;
-            continue;
-        }
-        if ((buf[0] >> 4) != 0xA && (buf[0] >> 4) != 0xB && (buf[0] >> 4) != 0xC) {
-            deadline -= 100;
-            continue;
-        }
-        if (buf[3] != hdr_cks(buf[0], buf[1], buf[2])) {
-            deadline -= 100;
-            continue;
-        }
-        paylen = (uint16_t)(buf[1] | (buf[2] << 8));
-        if (paylen < 1 || paylen > MAX_FRAME - 4) {
-            deadline -= 100;
-            continue;
-        }
-        total = (uint16_t)(paylen + 4);
-        memcpy(frame, buf, r < 64 ? (size_t)r : 64);
-        if (r >= total) {
-            *len = total;
+        size_t count = (size_t)n < total - used ? (size_t)n : total - used;
+        memcpy(frame + used, buf, count);
+        used += count;
+        if (used == total) {
+            *len = (uint16_t)total;
             return 0;
         }
-        /* read remaining chunks */
-        uint16_t want = (uint16_t)(total - r);
-        while (want > 0) {
-            r = gx_usb_read(d, buf, 64, 100);
-            if (r < 0) {
-                deadline -= 100;
-                if (deadline <= 0)
-                    return -1;
-                continue;
-            }
-            if (r > want)
-                r = want;
-            memcpy(&frame[total - want], buf, (size_t)r);
-            want = (uint16_t)(want - r);
-        }
-        *len = total;
-        return 0;
     }
-    return -1;
 }
 
 /* 发送 NOP 命令：发送 (dev, 0, 0, {0,0,0,0}, 4, 0, 0)
@@ -187,18 +159,8 @@ int gx_read_frame(struct goodix_dev *d, uint8_t *frame, uint16_t *len, int tmo)
  */
 int gx_send_nop(struct goodix_dev *d)
 {
-    uint8_t frame[12];
-    frame[0]  = 0xA0;
-    frame[1]  = 8;            /* 载荷长度 datalen+4 */
-    frame[2]  = 0;
-    frame[3]  = (uint8_t)(0xA0 + 8);   /* 帧头校验和 */
-    frame[4]  = 0x01;         /* 命令：more=1 */
-    frame[5]  = 5;            /* 数据长度 datalen+1 */
-    frame[6]  = 0;
-    frame[7]  = 0;            /* 4 个零数据字节 */
-    frame[8]  = 0;
-    frame[9]  = 0;
-    frame[10] = 0;
-    frame[11] = 0x88;         /* 无校验和标志：0x88 尾部 */
+    static const uint8_t frame[] = {
+        0xA0, 8, 0, 0xA8, 1, 5, 0, 0, 0, 0, 0, 0x88
+    };
     return usb_send_chunks(d, frame, sizeof(frame));
 }
