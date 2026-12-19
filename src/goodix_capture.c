@@ -34,44 +34,13 @@
 #include <stdlib.h>
 #include <unistd.h>
 #include <sys/time.h>
-#include <mbedtls/ssl.h>
 #include "goodix.h"
-
-/* CRC 校验：数据字节累加和必须等于 0xAA */
-static int verify_crc(const uint8_t *data, uint16_t len)
-{
-    uint8_t s = 0;
-    for (uint16_t i = 0; i < len; i++)
-        s += data[i];
-    return s == 0xAA ? 0 : -1;
-}
+#include "goodix_capture_frame.h"
 
 /* ---- 线上图像 CRC-32（图像数据 CRC-32 计算）----
  * 与 goodix.dat 同一个 CRC-32/MPEG-2（poly 0x04C11DB7，初值 FFFFFFFF，
  * 无最终异或），查表实现见 goodix_crc.c。图像数据末尾 4 字节是 CRC，
  * 存储序是每 16 位半字大端、半字间小端：crc = b1|b0<<8 | b3<<16|b2<<24。 */
-
-/* ---- 12bit 解包 + 转置（列优先像素解包）----
- * 线上 6 字节打包 4 个 12bit 像素；像素流是按列优先（每列 64px）发送的，
- * 解包时转置成行优先 80x64、每像素 16bit（值左对齐在低 12bit）。
- * in: 7680B packed；out: 10240B (80*64*2)。 */
-static void unpack_12bit_transpose(const uint8_t *in, uint8_t *out,
-                                   unsigned int packed_len)
-{
-    uint32_t k = 0;                         /* 线序像素号 */
-    for (unsigned int j = 0; j < packed_len; j += 6) {
-        uint16_t p0 = (uint16_t)(in[j + 1] + ((in[j] & 0xF) << 8));
-        uint16_t p1 = (uint16_t)((in[j] >> 4) + 16 * in[j + 3]);
-        uint16_t p2 = (uint16_t)(in[j + 2] + ((in[j + 5] & 0xF) << 8));
-        uint16_t p3 = (uint16_t)((in[j + 5] >> 4) + 16 * in[j + 4]);
-        uint16_t px[4] = { p0, p1, p2, p3 };
-        for (int t = 0; t < 4; t++, k++) {
-            uint32_t dst = k / 64 + 80 * (k % 64);   /* 转置: 列->行 */
-            out[2 * dst] = (uint8_t)px[t];
-            out[2 * dst + 1] = (uint8_t)(px[t] >> 8);
-        }
-    }
-}
 
 /* ---------------- 主机侧手指判别 ----------------
  * 新帧与无手指基线图像（d->img_base，全局基线图）做 8x8 分块
@@ -220,64 +189,6 @@ int gx_fdt_check_finger(struct goodix_dev *d, const uint8_t *img)
     return ret;
 }
 
-/* 解析一条设备数据 payload，提取图像帧。
- * payload[0]=cmd, [1:2]=v19, [3..]=data.
- * （设备数据）: 图像 == cmd0==2, cmd1/more 不检查;
- * data[0]==0xAA 是 POV 帧直接跳过; 图像数据在 data[5..], 长度 v19-6。
- * type 12 线上格式（图像数据）：
- *   data[5..5+7680) = 12bit packed 像素（列优先），随后 4B CRC-32/MPEG-2；
- *   校验 CRC 后解包转置成 80x64x16bit 帧（10240B）。
- * 返回 0 + 解包后的 16bit 帧（大小 *size）。 */
-static int parse_image_payload(const uint8_t *p, uint16_t plen,
-                               uint8_t *img, uint16_t cap, uint16_t *size)
-{
-    if (plen < 4)
-        return -1;
-    uint8_t cmd0 = p[0] >> 4;
-    uint16_t v19 = (uint16_t)(p[1] | (p[2] << 8));
-    if (v19 < 4 || 3 + v19 > plen)
-        return -1;
-    const uint8_t *data = &p[3];   /* data[0..v19-1] */
-    if (cmd0 != 2)
-        return -1;                 /* 不是图像帧（仅 cmd0==2） */
-    if (data[0] == 0xAA)
-        return -1;                 /* POV 帧 - 非图像像素 */
-    uint16_t ilen = (uint16_t)(v19 - 6);
-    if (ilen < 2)
-        return -1;
-    /* 尾部校验和字节：data[v19-1]；0x88 => 跳过，否则累加和==0xAA */
-    if (data[v19 - 1] != GF_NO_CHECK) {
-        if (verify_crc(&data[5], ilen) != 0)
-            return -1;
-    }
-    const uint8_t *w = &data[5];   /* 线上图像：打包像素 + crc32 */
-    /* 线上格式：末 4 字节 CRC-32（crc32(payload[0..ilen-4])），
-     * 半字大端存储。校验失败只告警不拒收（参考实现是拒收重等）。 */
-    if (ilen >= 10 && ((ilen - 4) % 6) == 0) {
-        uint32_t cw = (uint32_t)w[ilen - 3] | ((uint32_t)w[ilen - 4] << 8) |
-                      ((uint32_t)w[ilen - 1] << 16) | ((uint32_t)w[ilen - 2] << 24);
-        uint32_t cc = gx_crc32_mpeg2(w, ilen - 4, 0xFFFFFFFFu);
-        LOG("capture: image wire CRC32 %s (wire 0x%08x calc 0x%08x)",
-            cw == cc ? "OK" : "MISMATCH", cw, cc);
-        unsigned int packed = ilen - 4;             /* 7680 */
-        unsigned int npix = packed / 6 * 4;         /* 5120 */
-        if (npix * 2 <= cap) {
-            unpack_12bit_transpose(w, img, packed);
-            if (size)
-                *size = (uint16_t)(npix * 2);       /* 10240 */
-            return 0;
-        }
-    }
-    /* 非打包格式（其它 sensor）：原样交付 */
-    if (ilen > cap)
-        return -1;
-    if (img)
-        memcpy(img, w, ilen);
-    if (size)
-        *size = ilen;
-    return 0;
-}
-
 /* 图像预处理（16bit -> 8bit）在 goodix_imgproc.c 实现：参数化管线
  * gx_imgproc_to8bit + SIGFM 反锐化增强，声明见 goodix_imgproc.h（goodix.h
  * 末尾 include）。 */
@@ -300,10 +211,6 @@ static int is_tls_reconnect_req(const uint8_t *p, uint16_t plen)
     return (p[0] >> 4) == 13 && ((p[0] >> 1) & 0x7) == 5;
 }
 
-/* FDT/IRQ 推送帧：cmd0=3（设备数据 "--- cmd: fdt"）。
- * data[0:1] = IrqStatus (2=fdt-down 手指触碰,
- * 0x100=fdt-manual 采样回报, 0x200=fdt-up, 0x80/0x82=reverse, 0x800=fp reset)。
- * 返回 IrqStatus；非 FDT 帧返回 -1。 */
 static int fdt_irq_status(const uint8_t *p, uint16_t plen)
 {
     if (plen < 5)
@@ -340,7 +247,7 @@ static void handle_fdt_frame(struct goodix_dev *d, const uint8_t *p,
      * fpi_image_device_image_captured 的 state==CAPTURE 断言失败（卡死）。
      * 基线不从 reverse 帧学习（上面只在 2/0x200 学 up/down 表）。 */
     if (d->event_cb) {
-        if (irq == 2 || irq == 0x80 || irq == 0x82)
+        if (touch_irq(irq))
             d->event_cb(d, GX_EV_FINGER_DOWN, d->event_cb_user);
         else if (irq == 0x200)
             d->event_cb(d, GX_EV_FINGER_UP, d->event_cb_user);
@@ -485,10 +392,10 @@ static int dispatch_payload(struct goodix_dev *d, const uint8_t *pl,
              * 反向极性上报，同样请求取图（坏帧由下游 gx_fdt_check_finger
              * + 拒绝重布防循环筛除）。修复 enroll 偶发卡死：finger-detect
              * 上报 0x80 被忽略 -> 不取图 -> "no image frame received"。 */
-            if ((irq == 2 || irq == 0x80 || irq == 0x82) &&
+            if (touch_irq(irq) &&
                 img_req && !*img_req) {
                 uint8_t im[2] = { 1, 0 };
-                *img_req = 1;
+                *img_req = irq;
                 LOG("capture: finger touch (irq 0x%x), request image "
                     "(SetMode Image 0x20 [1,0])", irq);
                 gx_send_cmd(d, 0x20, im, 2, 200);
@@ -508,7 +415,7 @@ static int dispatch_payload(struct goodix_dev *d, const uint8_t *pl,
  * libfprint deactivate 正好落在这个窗口）。此时读完（~150ms，受 timeout
  * 限制）再由调用方检查 capture_stop。 */
 static int wait_image(struct goodix_dev *d, uint8_t *img, uint16_t *size,
-                      int timeout_ms, int cancellable)
+                      int timeout_ms, int cancellable, int *trigger)
 {
     uint8_t *pl = d->rx_scratch;    /* 设备级 payload 工作区 */
     int deadline = timeout_ms > 0 ? timeout_ms : 10000;
@@ -518,38 +425,34 @@ static int wait_image(struct goodix_dev *d, uint8_t *img, uint16_t *size,
     d->rx_acc_len = 0;
     if (tls)
         gx_tls_capture_mode(d, 1);
+    int result = -2;
     while (deadline > 0) {
         if (cancellable && d->capture_stop) {
-            if (tls)
-                gx_tls_capture_mode(d, 0);
-            return -4;
+            result = -4;
+            break;
         }
         uint16_t plen = sizeof(d->rx_scratch);
         int r = next_payload(d, pl, &plen, sizeof(d->rx_scratch), 200);
-        if (r < 0) {
-            if (tls)
-                gx_tls_capture_mode(d, 0);
-            return -3;
-        }
         if (r == 0) {
             deadline -= 200;
             continue;
         }
-        int dr = dispatch_payload(d, pl, plen, img, size, &img_req);
-        if (dr < 0) {
-            if (tls)
-                gx_tls_capture_mode(d, 0);
-            return -3;
+        if (r > 0)
+            r = dispatch_payload(d, pl, plen, img, size, &img_req);
+        if (r < 0) {
+            result = -3;
+            break;
         }
-        if (dr == 1) {
-            if (tls)
-                gx_tls_capture_mode(d, 0);
-            return 0;
+        if (r == 1) {
+            if (trigger)
+                *trigger = img_req;
+            result = 0;
+            break;
         }
     }
     if (tls)
         gx_tls_capture_mode(d, 0);
-    return -2;
+    return result;
 }
 
 /* 基线采样（FDT-manual）：SetMode(3,3,1) FDT-manual ->
@@ -654,7 +557,7 @@ int gx_capture_base_image(struct goodix_dev *d)
     uint16_t sz = 0;
     LOG("capture base image (SetMode Image 0x20 [1,0], no-finger frame)");
     gx_send_cmd(d, 0x20, im, 2, 200);
-    if (wait_image(d, d->img_base, &sz, 4000, 1) != 0 ||
+    if (wait_image(d, d->img_base, &sz, 4000, 1, NULL) != 0 ||
         sz != d->img_size) {
         LOG("base image capture failed (sz=%u)", sz);
         return -1;
@@ -700,7 +603,7 @@ int gx_capture_fresh_image(struct goodix_dev *d)
     }
     d->event_cb = NULL;
     gx_send_cmd(d, 0x20, im, 2, 200);
-    r = wait_image(d, tmp, &sz, 2000, 0);
+    r = wait_image(d, tmp, &sz, 2000, 0, NULL);
     d->event_cb = cb;
     if (r != 0 || sz != d->img_size) {
         free(tmp);
@@ -873,11 +776,21 @@ int gx_capture(struct goodix_dev *d, uint8_t *img, uint16_t *size)
     r = -2;
     {
         int direct = getenv("GOODIX_CAPTURE_IMAGE_MODE") != NULL;
-        int rejects = 0;
+        int rejects = 0, reverse_voids = 0;
+        uint16_t received;
         for (;;) {
-            r = wait_image(d, img, size, 10000, 1);
+            int trigger = 0;
+            received = 0;
+            r = wait_image(d, img, &received, 10000, 1, &trigger);
             if (r != 0)
                 break;
+            if (!received || received != d->img_size ||
+                (uint32_t)d->img_w * d->img_h != received / 2u || (received & 1)) {
+                r = -2;
+                break;
+            }
+            if (size)
+                *size = received;
             if (direct || !d->img_base_valid)
                 break;
             int v = gx_fdt_check_finger(d, img);
@@ -888,7 +801,16 @@ int gx_capture(struct goodix_dev *d, uint8_t *img, uint16_t *size)
                 r = -2;
                 break;
             }
-            if (v == 0) {
+            if (needs_resample(trigger, v, &reverse_voids)) {
+                /* #5: 连续反向空帧，只重采检测表。有效取图后再保存。 */
+                if (d->capture_stop)
+                    return -4;
+                LOG("capture: repeated reverse void frames, resampling FDT down");
+                if (gx_fdt_sample_base(d) != 0)
+                    LOG("capture: FDT resample failed");
+                if (d->capture_stop)
+                    return -4;
+            } else if (v == 0) {
                 /* 温度漂移处理：重建基线 -> FDT DOWN */
                 LOG("capture: temperature drift, rebuild all base");
                 gx_fdt_sample_base(d);

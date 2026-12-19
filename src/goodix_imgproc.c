@@ -95,7 +95,7 @@ static void stage_baseline(const struct goodix_dev *d, const uint8_t *img16,
             int v = (int)offset + (int)r - (int)b;
             buf[i] = (uint16_t)IMGPROC_CLAMP16(v);
         } else {
-            buf[i] = r;
+            buf[i] = r > IMGPROC_PX_MAX ? IMGPROC_PX_MAX : r;
         }
     }
 }
@@ -286,23 +286,21 @@ static inline int reflect101(int i, int n)
 }
 
 /* 可分离高斯（浮点），核同 cv::getGaussianKernel(round(8σ+1)|1, σ)。
- * 返回 0 成功、-1 分配失败（out 保持不变）。 */
-static int gauss_f(const float *in, float *out, int w, int h, float sigma)
+ * 水平结果全部写入 tmp 后才写 out，允许 in == out。 */
+static void gauss_f(const float *in, float *out, int w, int h, float sigma,
+                    float *restrict tmp, float *restrict k)
 {
-    int ks = ((int)lroundf(sigma * 8.0f + 1.0f)) | 1;
-    int r = ks / 2;
-    float *k, *tmp;
+    int limit = (w < h ? w : h) - 1;
+    int r = sigma >= limit ? limit : (int)lroundf(sigma * 8.0f + 1.0f) / 2;
+    if (r > limit)
+        r = limit;
+    int ks = 2 * r + 1;
     float ksum = 0.0f;
 
-    if (r >= w || r >= h)
-        r = (w < h ? w : h) - 1;
-    ks = 2 * r + 1;
-    k = malloc((size_t)ks * sizeof(float));
-    tmp = malloc((size_t)w * h * sizeof(float));
-    if (!k || !tmp) {
-        free(k);
-        free(tmp);
-        return -1;
+    if (!r) {
+        if (in != out)
+            memcpy(out, in, (size_t)w * h * sizeof(*out));
+        return;
     }
     for (int i = 0; i < ks; i++) {
         float t = (float)(i - r);
@@ -311,23 +309,31 @@ static int gauss_f(const float *in, float *out, int w, int h, float sigma)
     }
     for (int i = 0; i < ks; i++)
         k[i] /= ksum;
-    for (int y = 0; y < h; y++)
-        for (int x = 0; x < w; x++) {
-            float acc = 0.0f;
-            for (int j = -r; j <= r; j++)
-                acc += k[j + r] * in[y * w + reflect101(x + j, w)];
-            tmp[y * w + x] = acc;
+    for (int y = 0; y < h; y++) {
+        const float *row = in + y * w;
+        float *dst = tmp + y * w;
+        memset(dst, 0, w * sizeof(*dst));
+        for (int j = -r; j <= r; j++) {
+            float weight = k[j + r];
+            int start = j < 0 ? -j : 0;
+            int end = j > 0 ? w - j : w;
+            for (int x = 0; x < start; x++)
+                dst[x] += weight * row[reflect101(x + j, w)];
+            for (int x = start; x < end; x++)
+                dst[x] += weight * row[x + j];
+            for (int x = end; x < w; x++)
+                dst[x] += weight * row[reflect101(x + j, w)];
         }
-    for (int y = 0; y < h; y++)
-        for (int x = 0; x < w; x++) {
-            float acc = 0.0f;
-            for (int j = -r; j <= r; j++)
-                acc += k[j + r] * tmp[reflect101(y + j, h) * w + x];
-            out[y * w + x] = acc;
+    }
+    for (int y = 0; y < h; y++) {
+        float *dst = out + y * w;
+        memset(dst, 0, w * sizeof(*dst));
+        for (int j = -r; j <= r; j++) {
+            const float *row = tmp + reflect101(y + j, h) * w;
+            for (int x = 0; x < w; x++)
+                dst[x] += k[j + r] * row[x];
         }
-    free(k);
-    free(tmp);
-    return 0;
+    }
 }
 
 /* d = raw - base（浮点）；deghost 时减去 d 在 (base - mean(base)) 上的
@@ -357,24 +363,23 @@ static void ridge_diff(const uint8_t *img16, const uint8_t *base,
         dst[i] -= (float)(num / den * (imgproc_px16(base, i) - bmean));
 }
 
-/* DoG 带通：dst = G(σ1) - G(σ2)，原地可用（dst == src）。 */
-static int ridge_dog(const float *src, float *dst, int w, int h,
-                     float s1, float s2)
+/* 两次滤波共用水平缓冲和核，第二次直接覆盖原始差分。 */
+static int ridge_dog(float *buf, int w, int h, float s1, float s2)
 {
-    uint32_t npix = (uint32_t)w * h;
-    float *g1 = malloc(npix * sizeof(float));
-    float *g2 = malloc(npix * sizeof(float));
-    int r = -1;
+    size_t n = (size_t)w * h;
+    size_t max_kernel = 2 * (w < h ? w : h) - 1;
+    float *first = malloc((2 * n + max_kernel) * sizeof(*first));
+    if (!first)
+        return -1;
 
-    if (g1 && g2 && gauss_f(src, g1, w, h, s1) == 0 &&
-        gauss_f(src, g2, w, h, s2) == 0) {
-        for (uint32_t i = 0; i < npix; i++)
-            dst[i] = g1[i] - g2[i];
-        r = 0;
-    }
-    free(g1);
-    free(g2);
-    return r;
+    float *tmp = first + n;
+    float *kernel = tmp + n;
+    gauss_f(buf, first, w, h, s1, tmp, kernel);
+    gauss_f(buf, buf, w, h, s2, tmp, kernel);
+    for (size_t i = 0; i < n; i++)
+        buf[i] = first[i] - buf[i];
+    free(first);
+    return 0;
 }
 
 static int cmp_float(const void *a, const void *b)
@@ -496,16 +501,33 @@ static void ridge_clahe(uint8_t *img, int w, int h, float clip, int tiles)
     free(lut);
 }
 
-int gx_imgproc_signal(const struct goodix_dev *d,
-                      const struct gx_imgproc_params *p,
-                      const uint8_t *img16, struct gx_imgproc_signal *out)
+static bool valid_frame(const struct goodix_dev *d)
 {
+    return d && d->img_w && d->img_h &&
+           (uint32_t)d->img_w * d->img_h <= GF_IMG_MAX / 2;
+}
+
+static bool valid_dog(const struct gx_imgproc_params *p)
+{
+    return isfinite(p->dog_s1) && p->dog_s1 > 0 &&
+           isfinite(p->dog_s2) && p->dog_s2 > 0;
+}
+
+int gx_imgproc_quality(const struct goodix_dev *d,
+                      const struct gx_imgproc_params *p,
+                      const uint8_t *img16, struct gx_imgproc_signal *out,
+                      double threshold)
+{
+    if (!isfinite(threshold) || threshold < 0)
+        return -1;
+    if (!valid_frame(d) || !p || !img16 || !out || !valid_dog(p))
+        return -1;
     const uint8_t *base = select_base(d, p);
     uint32_t npix = (uint32_t)d->img_w * d->img_h;
     float *buf;
     double s = 0.0, s2 = 0.0;
 
-    if (!base || !npix || !out)
+    if (!base)
         return -1;
     buf = malloc(npix * sizeof(float));
     if (!buf)
@@ -514,7 +536,7 @@ int gx_imgproc_signal(const struct goodix_dev *d,
     for (uint32_t i = 0; i < npix; i++)
         s += buf[i];
     out->dc = (float)(s / npix);
-    if (ridge_dog(buf, buf, d->img_w, d->img_h, p->dog_s1, p->dog_s2) != 0) {
+    if (ridge_dog(buf, d->img_w, d->img_h, p->dog_s1, p->dog_s2) != 0) {
         free(buf);
         return -1;
     }
@@ -524,9 +546,27 @@ int gx_imgproc_signal(const struct goodix_dev *d,
         s2 += (double)buf[i] * buf[i];
     }
     s /= npix;
-    out->ridge = (float)sqrt(s2 / npix - s * s);
+    out->ridge = (float)sqrt(fmax(0.0, s2 / npix - s * s));
+    int pass = out->ridge >= threshold;
+    if (pass && threshold > 0) {
+        /* 限制单像素贡献，避免孤立坏点或局部尖峰撑高整帧能量。
+         * 归一化后每点最多贡献 16，达到门限即提前结束。 */
+        double energy = 0;
+        for (uint32_t i = 0; i < npix && energy < npix; i++) {
+            double v = (buf[i] - s) / threshold;
+            energy += fabs(v) >= 4.0 ? 16.0 : v * v;
+        }
+        pass = energy >= npix;
+    }
     free(buf);
-    return 0;
+    return pass;
+}
+
+int gx_imgproc_signal(const struct goodix_dev *d,
+                      const struct gx_imgproc_params *p,
+                      const uint8_t *img16, struct gx_imgproc_signal *out)
+{
+    return gx_imgproc_quality(d, p, img16, out, 0) == 1 ? 0 : -1;
 }
 
 /* RIDGE 管线主体。返回 0 成功；-1 无基线/分配失败（调用方回退 legacy）。 */
@@ -545,7 +585,7 @@ static int ridge_to8bit(const struct goodix_dev *d,
     if (!buf)
         return -1;
     ridge_diff(img16, base, npix, p->deghost, buf);
-    if (ridge_dog(buf, buf, d->img_w, d->img_h, p->dog_s1, p->dog_s2) == 0 &&
+    if (ridge_dog(buf, d->img_w, d->img_h, p->dog_s1, p->dog_s2) == 0 &&
         ridge_stretch(buf, out8, npix, p->pct_lo, p->pct_hi) == 0) {
         ridge_clahe(out8, d->img_w, d->img_h, p->clahe_clip, p->clahe_tiles);
         r = 0;
@@ -641,18 +681,17 @@ int gx_imgproc_to8bit(const struct goodix_dev *d,
     uint32_t hist[IMGPROC_PX_MAX + 1];
     int do_dump;
 
-    if (!d || !img16 || !out8 || !p)
+    if (!valid_frame(d) || !img16 || !out8 || !p)
         return -1;
     w = d->img_w;
     h = d->img_h;
-    if (w == 0 || h == 0)
+    if (p->mode == GX_IMGPROC_MODE_RIDGE && !valid_dog(p))
         return -1;
     if (p->flatfield && p->flatfield_r < 0)
         return -1;
     if (p->pct_lo > p->pct_hi || p->pct_hi > 100)
         return -1;
     npix = w * h;
-    memset(hist, 0, sizeof(hist));
 
     do_dump = getenv("GOODIX_DUMP_IMGPROC") != NULL;
 
@@ -687,17 +726,12 @@ int gx_imgproc_to8bit(const struct goodix_dev *d,
     if (do_dump)
         dump_pgm16("base8", imgproc_seq, w, h, buf);
 
-    if (p->flatfield) {
-        if (stage_flatfield(buf, w, h, p->flatfield_r, hist) == 0) {
-            if (do_dump)
-                dump_pgm16("flat8", imgproc_seq, w, h, buf);
-        } else {
-            /* 平场分配失败：回退为无平场直方图（输出仍合法） */
-            for (uint32_t i = 0; i < npix; i++)
-                hist[buf[i]]++;
-        }
+    memset(hist, 0, sizeof(hist));
+    if (p->flatfield && stage_flatfield(buf, w, h, p->flatfield_r, hist) == 0) {
+        if (do_dump)
+            dump_pgm16("flat8", imgproc_seq, w, h, buf);
     } else {
-        /* 无平场：直接用 buf 建直方图（clamp 后值在 [0,4095]） */
+        /* 未启用平场或临时缓冲分配失败。 */
         for (uint32_t i = 0; i < npix; i++)
             hist[buf[i]]++;
     }

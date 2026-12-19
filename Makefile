@@ -40,3 +40,15 @@ clean:
 	rm -f $(OBJS) goodix-cli image-*.pgm
 
 .PHONY: all clean
+
+.PHONY: check
+check:
+	@set -eu; test_bin=$$(mktemp ./test-imgproc.XXXXXX); \
+	trap 'rm -f "$$test_bin"' EXIT; \
+	$(CC) $(CFLAGS) -UNDEBUG tools/test_imgproc.c src/goodix_imgproc.c -lm -o "$$test_bin"; \
+	env -u GOODIX_DUMP_IMGPROC "$$test_bin"; \
+	$(CC) $(CFLAGS) -UNDEBUG tools/test_capture.c src/goodix_crc.c -lm -o "$$test_bin"; \
+	"$$test_bin"
+	@for script in install-goodixgf*.sh tools/install-common.sh; do bash -n "$$script" || exit 1; done
+
+src/goodix_capture.o: include/goodix_capture_frame.h

@@ -45,22 +45,11 @@ if [ ! -f "$SRC/libfprint/sigfm/sigfm.h" ]; then
 fi
 SRC="$(cd "$SRC" && pwd)"
 
-# Windows 拷来的源码常带 CRLF 行尾：gcc/meson 能容忍，但 g-ir-scanner
-# 的 gtk-doc 解析器会直接报 "identifier not found on the first line"。
-# 先把全树文本文件行尾规范为 LF（git clone 的 fork 已是 LF，此步幂等）。
-echo "==> 规范化源码行尾（CRLF -> LF）"
-if command -v dos2unix >/dev/null 2>&1; then
-  find "$SRC" -type f \( -name '*.[ch]' -o -name '*.cpp' -o -name '*.hpp' -o \
-    -name '*.build' -o -name '*.txt' -o -name '*.py' -o -name '*.md' -o \
-    -name '*.ver' -o -name '*.xml' -o -name '*.policy' \) -print0 | \
-    xargs -0 -r dos2unix -q --
-else
-  find "$SRC" -type f -print0 | while IFS= read -r -d '' f; do
-    if grep -Iq $'\r' "$f" 2>/dev/null; then
-      sed -i 's/\r$//' "$f"
-    fi
-  done
-fi
+source "$GOODIX_LINUX/tools/install-common.sh"
+[[ -f "$SRC/meson.build" && -f "$SRC/libfprint/sigfm/sigfm.cpp" ]] || {
+  echo "Missing meson.build or libfprint/sigfm/sigfm.cpp in $SRC" >&2
+  exit 1
+}
 
 # ---------------- 1. 依赖 ----------------
 echo "==> [1/5] 检查/安装依赖（含 SIGFM 所需的 OpenCV>=4.5 / doctest）"
@@ -92,6 +81,8 @@ fi
 for t in meson ninja gcc g++ pkg-config python3; do
   command -v "$t" >/dev/null 2>&1 || { DEP_OK=0; break; }
 done
+
+goodix_check_tls 2>/dev/null || DEP_OK=0
 
 if [ "$DEP_OK" = "1" ]; then
   echo "    构建依赖已全部就绪，跳过包管理器安装"
@@ -209,175 +200,12 @@ echo "    OpenCV $OPENCV_VER 满足 SIGFM 要求"
 
 # ---------------- 2. 复制驱动 ----------------
 echo "==> [2/5] 复制 goodixgf 驱动与协议核心 -> $SRC"
-D="$SRC/libfprint/drivers/goodixgf"
-mkdir -p "$D/core"
-cp "$GOODIX_LINUX/src/goodixgf.c" "$D/"
-cp "$GOODIX_LINUX/src/transport.c" \
-   "$GOODIX_LINUX/src/goodix_frame.c" \
-   "$GOODIX_LINUX/src/goodix_cmd.c" \
-   "$GOODIX_LINUX/src/goodix_psk.c" \
-   "$GOODIX_LINUX/src/goodix_tls.c" \
-   "$GOODIX_LINUX/src/goodix_fwupdate.c" \
-   "$GOODIX_LINUX/src/goodix_init.c" \
-   "$GOODIX_LINUX/src/goodix_capture.c" \
-   "$GOODIX_LINUX/src/goodix_base.c" \
-   "$GOODIX_LINUX/src/goodix_otp.c" \
-   "$GOODIX_LINUX/src/goodix_imgproc.c" \
-   "$GOODIX_LINUX/src/goodix_crc.c" \
-   "$D/core/"
-cp "$GOODIX_LINUX/include/goodix.h" \
-   "$GOODIX_LINUX/include/goodix_imgproc.h" "$D/core/"
-# goodix_fw.h（厂商固件镜像）可选：没有时驱动只比较版本，绝不擦除或烧写。
-# 同时删除上次运行留在源码树里的旧副本，避免被沿用。
-if [ -f "$GOODIX_LINUX/include/goodix_fw.h" ]; then
-  cp "$GOODIX_LINUX/include/goodix_fw.h" "$D/core/"
-else
-  rm -f "$D/core/goodix_fw.h"
-fi
-
-# 复制的驱动文件若来自 Windows checkout 可能带 CRLF（g-ir-scanner 的 gtk-doc
-# 解析器不认 \r），与源码树同样做行尾规范化。
-if command -v dos2unix >/dev/null 2>&1; then
-  find "$D" -type f -name '*.[ch]' -print0 | xargs -0 -r dos2unix -q --
-else
-  find "$D" -type f -name '*.[ch]' -print0 | while IFS= read -r -d '' f; do
-    if grep -Iq $'\r' "$f" 2>/dev/null; then
-      sed -i 's/\r$//' "$f"
-    fi
-  done
-fi
+goodix_check_tls
+goodix_prepare_sources
 
 # ---------------- 3. patch meson 与 SIGFM（幂等，锚点对应该 fork 的实际结构） ----------------
 echo "==> [3/5] patch meson.build 与 SIGFM"
-python3 - "$SRC" <<'PYEOF'
-import sys
-
-src = sys.argv[1]
-
-# --- 3a. 根 meson.build：为 goodixgf 追加 optional_deps ---
-# fork 构建系统用 default_drivers + driver_helper_mapping + optional_deps，
-# 无 drivers_info dict；goodixgf 的 mbedtls/openssl
-# 依赖在此注入（白盒 AES/HMAC 用 OpenSSL libcrypto）。
-p = src + '/meson.build'
-s = open(p).read()
-if "'goodixgf'" not in s:
-    anchor = "if udev_rules.disabled()\n"
-    block = """# goodixgf: TLS-PSK 通道（mbedtls）+ 白盒 AES/HMAC（OpenSSL libcrypto）。
-if 'goodixgf' in drivers
-  optional_deps += [
-    cc.find_library('mbedtls'),
-    cc.find_library('mbedx509'),
-    cc.find_library('mbedcrypto'),
-    cc.find_library('crypto'),
-  ]
-endif
-
-"""
-    if anchor not in s:
-        sys.exit("!! 根 meson.build 中找不到 'if udev_rules.disabled()' 锚点（fork 版本变化？），"
-                 "请手动在 optional_deps 收集后加 goodixgf 依赖块")
-    s = s.replace(anchor, block + anchor, 1)
-    open(p, 'w').write(s)
-
-# --- 3b. libfprint/meson.build：driver_sources 注册（fork 用数组格式） ---
-# 已存在 goodixgf 条目时（本脚本之前跑过）整体替换，保证新增/删除核心源
-# 文件（如 goodix_crc.c）能幂等生效；不存在时在 goodixmoc 之后追加。
-p = src + '/libfprint/meson.build'
-s = open(p).read()
-entry = """    'goodixgf' :
-        [ 'drivers/goodixgf/goodixgf.c',
-          'drivers/goodixgf/core/transport.c',
-          'drivers/goodixgf/core/goodix_frame.c',
-          'drivers/goodixgf/core/goodix_cmd.c',
-          'drivers/goodixgf/core/goodix_psk.c',
-          'drivers/goodixgf/core/goodix_tls.c',
-          'drivers/goodixgf/core/goodix_fwupdate.c',
-          'drivers/goodixgf/core/goodix_init.c',
-          'drivers/goodixgf/core/goodix_capture.c',
-          'drivers/goodixgf/core/goodix_base.c',
-          'drivers/goodixgf/core/goodix_otp.c',
-          'drivers/goodixgf/core/goodix_imgproc.c',
-          'drivers/goodixgf/core/goodix_crc.c' ],
-"""
-if "'goodixgf'" in s:
-    import re
-    pat = re.compile(r"    'goodixgf' :\n        \[.*?\],\n", re.S)
-    if not pat.search(s):
-        sys.exit("!! libfprint/meson.build 中 goodixgf 条目格式异常，请手动检查")
-    s = pat.sub(entry, s, count=1)
-else:
-    anchor = "    'goodixmoc' :\n        [ 'drivers/goodixmoc/goodix.c', 'drivers/goodixmoc/goodix_proto.c' ],\n"
-    if anchor not in s:
-        sys.exit("!! libfprint/meson.build 中找不到 goodixmoc 源文件锚点（fork 结构变化？），"
-                 "请手动在 driver_sources 中加 goodixgf 条目")
-    s = s.replace(anchor, anchor + entry, 1)
-open(p, 'w').write(s)
-
-# --- 3c. sigfm/meson.build：OpenCV pkg-config 名 opencv4/opencv5 双兼容 ---
-# pkg-config 名随 OpenCV 版本而异：4.x 为 opencv4，5.x 为 opencv5
-# （features2d 模块同时更名为 features，兼容头 features2d.hpp 仍在），
-# 与发行版无关（Debian/Fedora 当前 4.x，CachyOS/Arch 滚动 5.x）。
-# 两者均满足 SIFT >= 4.5，逐一探测。fork 可能因 meson submodule 重置
-# 回到 dependency('opencv4')，此步幂等保证每次运行都适配。
-p = src + '/libfprint/sigfm/meson.build'
-s = open(p).read()
-if "'opencv5'" not in s:
-    old = "opencv = dependency('opencv4', required: true)"
-    new = """# OpenCV 的 pkg-config 名随版本而异：4.x 为 opencv4，5.x 为 opencv5
-# （features2d 模块更名为 features，兼容头仍在）。
-opencv = dependency('opencv4', required: false)
-if not opencv.found()
-  opencv = dependency('opencv5', required: true)
-endif"""
-    if old not in s:
-        sys.exit("!! sigfm/meson.build 中找不到 opencv4 依赖行（fork 结构变化？），"
-                 "请手动在 sigfm/meson.build 中加 opencv5 回退")
-    s = s.replace(old, new, 1)
-    open(p, 'w').write(s)
-
-# --- 3d. sigfm/sigfm.cpp：两处匹配修复（防止冒认） ---
-# 已向上游 libfprint !530 提交；fork 合入之前在此应用。
-# 1. match::operator< 只比较 p1.y，std::set 每一行关键点只保留一个对应，
-#    其余被静默丢弃。
-# 2. 位移 <= 2px 的对应来自传感器固定图案（每帧同一像素，与手指无关），
-#    而不是手指：不过滤时冒认帧得分 2000-13000，阈值仅 20。
-p = src + '/libfprint/sigfm/sigfm.cpp'
-s = orig = open(p).read()
-old = """        return (this->p1.y < right.p1.y) ||
-               ((this->p1.y < right.p1.y) && this->p1.x < right.p1.x);
-"""
-new = """        return std::tie(p1.y, p1.x, p2.y, p2.x) <
-               std::tie(right.p1.y, right.p1.x, right.p2.y, right.p2.x);
-"""
-s = s.replace(old, new, 1)
-if 'min_displacement' not in s:
-    fixes = [
-        ("constexpr auto min_match = 5;\n",
-         """constexpr auto min_match = 5;
-// Correspondences whose keypoints sit at (almost) the same sensor pixel come
-// from the sensor's fixed pattern, not from the finger: they are dropped.
-constexpr auto min_displacement = 2.0;
-"""),
-        ("""                matches_unique.emplace(
-                    match{frame->keypoints.at(match_1.queryIdx).pt,
-                          enrolled->keypoints.at(match_1.trainIdx).pt});
-""",
-         """                const cv::Point2f& kp1 = frame->keypoints.at(match_1.queryIdx).pt;
-                const cv::Point2f& kp2 = enrolled->keypoints.at(match_1.trainIdx).pt;
-                if (cv::norm(kp1 - kp2) <= min_displacement)
-                    continue;
-                matches_unique.emplace(match{kp1, kp2});
-"""),
-    ]
-    for old, new in fixes:
-        if old not in s:
-            sys.exit("!! sigfm/sigfm.cpp 中找不到 SIGFM 匹配锚点（fork 结构变化？），"
-                     "请按 3d 步骤上方说明手动应用这两处修复")
-        s = s.replace(old, new, 1)
-if s != orig:
-    open(p, 'w').write(s)
-print('patched: optional_deps + driver_sources (goodixgf) + sigfm opencv fallback + sigfm matching fixes')
-PYEOF
+python3 "$GOODIX_LINUX/tools/patch_libfprint.py" "$SRC"
 
 # ---------------- 4. 编译安装 ----------------
 echo "==> [4/5] 编译安装"
@@ -390,25 +218,8 @@ else
 fi
 # 保持 introspection 开启（fork 默认值）：tests/meson.build 依赖它生成驱动测试，
 # 关闭可能在配置阶段触发问题。GIR 生成问题已由行尾规范化根治。
-GIR_OPT="-Dintrospection=true"
-
 cd "$SRC"
-# 注意：fork 的 meson_options.txt 没有 installed-tests 选项，不能传
-# -Dinstalled-tests=false，否则 meson setup 报未知选项。
-if [ -d build ]; then
-  meson setup build --reconfigure \
-    --prefix=/usr --libdir="$LIBDIR" \
-    -Ddrivers=goodixgf -Ddoc=false \
-    -Dudev_rules=enabled -Dudev_hwdb=enabled "$GIR_OPT"
-else
-  meson setup build \
-    --prefix=/usr --libdir="$LIBDIR" \
-    -Ddrivers=goodixgf -Ddoc=false \
-    -Dudev_rules=enabled -Dudev_hwdb=enabled "$GIR_OPT"
-fi
-ninja -C build
-sudo ninja -C build install
-sudo ldconfig
+goodix_build_install
 
 # ---------------- 5. udev + fprintd ----------------
 echo "==> [5/5] 安装 udev 规则 + 重启 fprintd"

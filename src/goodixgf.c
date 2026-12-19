@@ -26,6 +26,8 @@
 #define FP_COMPONENT "goodixgf"
 
 #include <glib.h>
+#include <math.h>
+#include <errno.h>
 #include <string.h>
 
 #include "drivers_api.h"
@@ -93,6 +95,22 @@ G_DECLARE_FINAL_TYPE (FpiDeviceGoodixGF, fpi_device_goodixgf,
                       FPI, DEVICE_GOODIXGF, FpImageDevice)
 G_DEFINE_TYPE (FpiDeviceGoodixGF, fpi_device_goodixgf, FP_TYPE_IMAGE_DEVICE)
 
+static double
+gf_threshold (const char *name, double fallback)
+{
+  const gchar *text = g_getenv (name);
+  gchar *end;
+  double value;
+
+  if (!text || !*text)
+    return fallback;
+  errno = 0;
+  value = g_ascii_strtod (text, &end);
+  if (errno || end == text || *end || !isfinite (value) || value < 0)
+    return fallback;
+  return value;
+}
+
 static const FpIdEntry id_table[] = {
   { .vid = 0x27c6, .pid = 0x5125 },
   { .vid = 0x27c6, .pid = 0x5135 },
@@ -107,8 +125,7 @@ static gboolean
 gf_enroll_frame_dup (const uint8_t *new8,
                      const uint8_t (*accepted)[GF_ENROLL_NPIX], int n)
 {
-  const gchar *e = g_getenv ("GOODIX_ENROLL_MIN_DIFF");
-  gdouble min_diff = e && *e ? g_ascii_strtod (e, NULL) : GF_ENROLL_MIN_DIFF;
+  gdouble min_diff = gf_threshold ("GOODIX_ENROLL_MIN_DIFF", GF_ENROLL_MIN_DIFF);
 
   if (min_diff <= 0.0)
     return FALSE;               /* 显式禁用多样性检查 */
@@ -256,6 +273,10 @@ gf_capture_worker (gpointer user_data)
   struct goodix_dev *gx = self->gx;
   uint8_t *img = g_malloc (GF_IMG_MAX);
   int empty_rounds = 0;
+  struct gx_imgproc_params p = GX_IMGPROC_SIGFM_PARAMS;
+  double min_ridge = gf_threshold ("GOODIX_MIN_RIDGE", GF_MIN_RIDGE);
+
+  gx_imgproc_apply_env (&p);
 
   fp_dbg ("capture worker started");
 
@@ -269,41 +290,34 @@ gf_capture_worker (gpointer user_data)
 
       if (r == 0 && sz == (uint16_t) (gx->img_w * gx->img_h * 2))
         {
-          FpImage *fimg = fp_image_new (gx->img_w, gx->img_h);
-          struct gx_imgproc_params p = GX_IMGPROC_SIGFM_PARAMS;
+          FpImage *fimg;
+          struct gx_imgproc_signal sig = { 0 };
 
           empty_rounds = 0;
-          /* 16bit 原帧 -> 8bit：参数化管线（baseline 减差 / 低频平场 /
-           * 百分位拉伸 + 反锐化增强）。驱动默认走 GX_IMGPROC_SIGFM_PARAMS
-           * （开启增强）：80x64 小图弱按压/轻触下 SIFT 关键点少且不稳定，
-           * 反锐化提升脊谷局部对比度与关键点可复现性，缓解验证间歇性
-           * no-match（匹配对 <5 时 sigfm_match_score 直接归 0）。
-           * 可用 GOODIX_IMGPROC_ENHANCE=none 关掉、GOODIX_IMGPROC_* 调参；
-           * 修改任何图像参数后必须 fprintd-delete 重新 enroll。 */
-          gx_imgproc_apply_env (&p);
-          gx_imgproc_to8bit (gx, &p, img, fimg->data);
+          if (min_ridge > 0)
+            {
+              int quality = gx_imgproc_quality (gx, &p, img, &sig, min_ridge);
 
-          /* 质量门限：脊谷对比度过低（空触发/轻触/悬空）按重试处理 */
-          {
-            struct gx_imgproc_signal sig;
-            const gchar *e = g_getenv ("GOODIX_MIN_RIDGE");
-            gdouble min_ridge = e && *e ? g_ascii_strtod (e, NULL) : GF_MIN_RIDGE;
+              fp_info ("frame signal dc=%.0f ridge=%.1f quality=%d",
+                       sig.dc, sig.ridge, quality);
+              if (quality != 1)
+                {
+                  fp_warn ("frame quality insufficient or unavailable, retrying");
+                  gf_post (self, gf_on_retry_scan, NULL, NULL, FALSE);
+                  gx_wait_finger_up (gx, 15000);
+                  continue;
+                }
+            }
 
-            if (gx_imgproc_signal (gx, &p, img, &sig) == 0)
-              {
-                fp_info ("frame signal dc=%.0f ridge=%.1f", sig.dc, sig.ridge);
-                if (sig.ridge < min_ridge)
-                  {
-                    fp_warn ("frame too weak (ridge %.1f < %.1f) - "
-                             "place the finger flat and try again",
-                             sig.ridge, min_ridge);
-                    gf_post (self, gf_on_retry_scan, NULL, NULL, FALSE);
-                    g_object_unref (fimg);
-                    gx_wait_finger_up (gx, 15000);
-                    continue;
-                  }
-              }
-          }
+          fimg = fp_image_new (gx->img_w, gx->img_h);
+          if (gx_imgproc_to8bit (gx, &p, img, fimg->data) != 0)
+            {
+              fp_warn ("frame conversion failed");
+              g_object_unref (fimg);
+              gf_post (self, gf_on_retry_scan, NULL, NULL, FALSE);
+              gx_wait_finger_up (gx, 15000);
+              continue;
+            }
           /* 这是一个完整的按压帧。SIGFM 使用对尺度/旋转不敏感的 SIFT
            * 关键点；保持 FPI_IMAGE_PARTIAL 不设置，因为设置后会被裁剪
            * 边缘特征。 */

@@ -79,6 +79,12 @@ int gx_imgproc_signal(const struct goodix_dev *d,
                       const struct gx_imgproc_params *p,
                       const uint8_t *img16, struct gx_imgproc_signal *out);
 
+/* 全局标准差和限幅 RMS 都须达到门限。1 可用，0 弱帧，-1 无法测量。 */
+int gx_imgproc_quality(const struct goodix_dev *d,
+                       const struct gx_imgproc_params *p,
+                       const uint8_t *img16, struct gx_imgproc_signal *out,
+                       double threshold);
+
 /* 标定 dump：GOODIX_DUMP_IMGPROC=1 时把 16bit 帧原样写成
  * imgproc-<seq>-<stage>.pgm（P5 maxval 4095，大端），seq 为下一帧序号。
  * 用于离线复现整条管线（raw16/base16/pre16）。 */

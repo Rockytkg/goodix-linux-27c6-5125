@@ -45,22 +45,11 @@ if [ ! -f "$SRC/libfprint/sigfm/sigfm.h" ]; then
 fi
 SRC="$(cd "$SRC" && pwd)"
 
-# Source code copied from Windows often has CRLF line endings: gcc/meson tolerate it,
-# but g-ir-scanner's gtk-doc parser reports "identifier not found on the first line".
-# Normalize line endings to LF for the entire tree first (git clone of fork already LF, idempotent).
-echo "==> Normalizing source line endings (CRLF -> LF)"
-if command -v dos2unix >/dev/null 2>&1; then
-  find "$SRC" -type f \( -name '*.[ch]' -o -name '*.cpp' -o -name '*.hpp' -o \
-    -name '*.build' -o -name '*.txt' -o -name '*.py' -o -name '*.md' -o \
-    -name '*.ver' -o -name '*.xml' -o -name '*.policy' \) -print0 | \
-    xargs -0 -r dos2unix -q --
-else
-  find "$SRC" -type f -print0 | while IFS= read -r -d '' f; do
-    if grep -Iq $'\r' "$f" 2>/dev/null; then
-      sed -i 's/\r$//' "$f"
-    fi
-  done
-fi
+source "$GOODIX_LINUX/tools/install-common.sh"
+[[ -f "$SRC/meson.build" && -f "$SRC/libfprint/sigfm/sigfm.cpp" ]] || {
+  echo "Missing meson.build or libfprint/sigfm/sigfm.cpp in $SRC" >&2
+  exit 1
+}
 
 # ---------------- 1. Dependencies ----------------
 echo "==> [1/5] Checking/installing dependencies (including OpenCV>=4.5 / doctest required by SIGFM)"
@@ -95,6 +84,8 @@ fi
 for t in meson ninja gcc g++ pkg-config python3; do
   command -v "$t" >/dev/null 2>&1 || { DEP_OK=0; break; }
 done
+
+goodix_check_tls 2>/dev/null || DEP_OK=0
 
 if [ "$DEP_OK" = "1" ]; then
   echo "    All build dependencies already present, skipping package manager installation"
@@ -214,180 +205,12 @@ echo "    OpenCV $OPENCV_VER meets SIGFM requirements"
 
 # ---------------- 2. Copy driver ----------------
 echo "==> [2/5] Copying goodixgf driver and protocol core -> $SRC"
-D="$SRC/libfprint/drivers/goodixgf"
-mkdir -p "$D/core"
-cp "$GOODIX_LINUX/src/goodixgf.c" "$D/"
-cp "$GOODIX_LINUX/src/transport.c" \
-   "$GOODIX_LINUX/src/goodix_frame.c" \
-   "$GOODIX_LINUX/src/goodix_cmd.c" \
-   "$GOODIX_LINUX/src/goodix_psk.c" \
-   "$GOODIX_LINUX/src/goodix_tls.c" \
-   "$GOODIX_LINUX/src/goodix_fwupdate.c" \
-   "$GOODIX_LINUX/src/goodix_init.c" \
-   "$GOODIX_LINUX/src/goodix_capture.c" \
-   "$GOODIX_LINUX/src/goodix_base.c" \
-   "$GOODIX_LINUX/src/goodix_otp.c" \
-   "$GOODIX_LINUX/src/goodix_imgproc.c" \
-   "$GOODIX_LINUX/src/goodix_crc.c" \
-   "$D/core/"
-cp "$GOODIX_LINUX/include/goodix.h" \
-   "$GOODIX_LINUX/include/goodix_imgproc.h" "$D/core/"
-# goodix_fw.h (vendor firmware image) is optional: without it the driver only
-# compares the version and never erases or flashes. A copy left in the source
-# tree by an earlier run is removed so it is not picked up.
-if [ -f "$GOODIX_LINUX/include/goodix_fw.h" ]; then
-  cp "$GOODIX_LINUX/include/goodix_fw.h" "$D/core/"
-else
-  rm -f "$D/core/goodix_fw.h"
-fi
-
-# Copied driver files from a Windows checkout may carry CRLF (g-ir-scanner's gtk-doc
-# parser doesn't recognize \r), normalize line endings like the source tree.
-if command -v dos2unix >/dev/null 2>&1; then
-  find "$D" -type f -name '*.[ch]' -print0 | xargs -0 -r dos2unix -q --
-else
-  find "$D" -type f -name '*.[ch]' -print0 | while IFS= read -r -d '' f; do
-    if grep -Iq $'\r' "$f" 2>/dev/null; then
-      sed -i 's/\r$//' "$f"
-    fi
-  done
-fi
+goodix_check_tls
+goodix_prepare_sources
 
 # ---------------- 3. Patch meson + SIGFM (idempotent, anchors match fork's actual structure) ----------------
 echo "==> [3/5] Patching meson.build and SIGFM"
-python3 - "$SRC" <<'PYEOF'
-import sys
-
-src = sys.argv[1]
-
-# --- 3a. Root meson.build: append optional_deps for goodixgf ---
-# Fork's build system uses default_drivers + driver_helper_mapping + optional_deps,
-# no drivers_info dict; goodixgf's mbedtls/openssl dependencies are injected here
-# (whitebox AES/HMAC uses OpenSSL libcrypto).
-p = src + '/meson.build'
-s = open(p).read()
-if "'goodixgf'" not in s:
-    anchor = "if udev_rules.disabled()\n"
-    block = """# goodixgf: TLS-PSK channel (mbedtls) + whitebox AES/HMAC (OpenSSL libcrypto).
-if 'goodixgf' in drivers
-  optional_deps += [
-    cc.find_library('mbedtls'),
-    cc.find_library('mbedx509'),
-    cc.find_library('mbedcrypto'),
-    cc.find_library('crypto'),
-  ]
-endif
-
-"""
-    if anchor not in s:
-        sys.exit("!! Cannot find 'if udev_rules.disabled()' anchor in root meson.build (fork version changed?), "
-                 "please manually add goodixgf dependency block after optional_deps collection")
-    s = s.replace(anchor, block + anchor, 1)
-    open(p, 'w').write(s)
-
-# --- 3b. libfprint/meson.build: driver_sources registration (fork uses array format) ---
-# When a goodixgf entry already exists (script previously run), replace it wholesale so
-# that added/removed core sources (e.g. goodix_crc.c) take effect idempotently; otherwise
-# append it after goodixmoc.
-p = src + '/libfprint/meson.build'
-s = open(p).read()
-entry = """    'goodixgf' :
-        [ 'drivers/goodixgf/goodixgf.c',
-          'drivers/goodixgf/core/transport.c',
-          'drivers/goodixgf/core/goodix_frame.c',
-          'drivers/goodixgf/core/goodix_cmd.c',
-          'drivers/goodixgf/core/goodix_psk.c',
-          'drivers/goodixgf/core/goodix_tls.c',
-          'drivers/goodixgf/core/goodix_fwupdate.c',
-          'drivers/goodixgf/core/goodix_init.c',
-          'drivers/goodixgf/core/goodix_capture.c',
-          'drivers/goodixgf/core/goodix_base.c',
-          'drivers/goodixgf/core/goodix_otp.c',
-          'drivers/goodixgf/core/goodix_imgproc.c',
-          'drivers/goodixgf/core/goodix_crc.c' ],
-"""
-if "'goodixgf'" in s:
-    import re
-    pat = re.compile(r"    'goodixgf' :\n        \[.*?\],\n", re.S)
-    if not pat.search(s):
-        sys.exit("!! malformed goodixgf entry in libfprint/meson.build, please inspect manually")
-    s = pat.sub(entry, s, count=1)
-else:
-    anchor = "    'goodixmoc' :\n        [ 'drivers/goodixmoc/goodix.c', 'drivers/goodixmoc/goodix_proto.c' ],\n"
-    if anchor not in s:
-        sys.exit("!! Cannot find goodixmoc source file anchor in libfprint/meson.build (fork structure changed?), "
-                 "please manually add goodixgf entry to driver_sources")
-    s = s.replace(anchor, anchor + entry, 1)
-open(p, 'w').write(s)
-
-# --- 3c. sigfm/meson.build: accept both opencv4/opencv5 pkg-config names ---
-# The pkg-config name varies with the OpenCV version: 4.x is opencv4, 5.x is opencv5
-# (features2d module also renamed to features, compat header features2d.hpp still present),
-# independent of the distro (Debian/Fedora are 4.x today, CachyOS/Arch rolling 5.x).
-# Both satisfy SIFT >= 4.5, probe one after the other. The fork may revert to
-# dependency('opencv4') on meson submodule reset; this step is idempotent and
-# adapts on every run.
-p = src + '/libfprint/sigfm/meson.build'
-s = open(p).read()
-if "'opencv5'" not in s:
-    old = "opencv = dependency('opencv4', required: true)"
-    new = """# OpenCV pkg-config name varies by version: 4.x is opencv4, 5.x is opencv5
-# (features2d module renamed to features, compat header still present).
-opencv = dependency('opencv4', required: false)
-if not opencv.found()
-  opencv = dependency('opencv5', required: true)
-endif"""
-    if old not in s:
-        sys.exit("!! cannot find opencv4 dependency line in sigfm/meson.build (fork structure changed?), "
-                 "please manually add opencv5 fallback to sigfm/meson.build")
-    s = s.replace(old, new, 1)
-    open(p, 'w').write(s)
-
-# --- 3d. sigfm/sigfm.cpp: two matching fixes against false accepts ---
-# Proposed upstream on libfprint !530; applied here until the fork has them.
-# 1. match::operator< compared only p1.y, so std::set kept one correspondence
-#    per keypoint row and silently dropped the others.
-# 2. Correspondences displaced by <= 2 px come from the sensor's fixed pattern
-#    (same pixels in every frame, whatever the finger), not from the finger:
-#    without this filter impostor frames scored 2,000-13,000 against a
-#    threshold of 20.
-p = src + '/libfprint/sigfm/sigfm.cpp'
-s = orig = open(p).read()
-old = """        return (this->p1.y < right.p1.y) ||
-               ((this->p1.y < right.p1.y) && this->p1.x < right.p1.x);
-"""
-new = """        return std::tie(p1.y, p1.x, p2.y, p2.x) <
-               std::tie(right.p1.y, right.p1.x, right.p2.y, right.p2.x);
-"""
-s = s.replace(old, new, 1)
-if 'min_displacement' not in s:
-    fixes = [
-        ("constexpr auto min_match = 5;\n",
-         """constexpr auto min_match = 5;
-// Correspondences whose keypoints sit at (almost) the same sensor pixel come
-// from the sensor's fixed pattern, not from the finger: they are dropped.
-constexpr auto min_displacement = 2.0;
-"""),
-        ("""                matches_unique.emplace(
-                    match{frame->keypoints.at(match_1.queryIdx).pt,
-                          enrolled->keypoints.at(match_1.trainIdx).pt});
-""",
-         """                const cv::Point2f& kp1 = frame->keypoints.at(match_1.queryIdx).pt;
-                const cv::Point2f& kp2 = enrolled->keypoints.at(match_1.trainIdx).pt;
-                if (cv::norm(kp1 - kp2) <= min_displacement)
-                    continue;
-                matches_unique.emplace(match{kp1, kp2});
-"""),
-    ]
-    for old, new in fixes:
-        if old not in s:
-            sys.exit("!! Cannot find SIGFM matching anchors in sigfm/sigfm.cpp (fork structure changed?), "
-                     "please apply the two fixes described above step 3d manually")
-        s = s.replace(old, new, 1)
-if s != orig:
-    open(p, 'w').write(s)
-print('patched: optional_deps + driver_sources (goodixgf) + sigfm opencv fallback + sigfm matching fixes')
-PYEOF
+python3 "$GOODIX_LINUX/tools/patch_libfprint.py" "$SRC"
 
 # ---------------- 4. Compile and install ----------------
 echo "==> [4/5] Compiling and installing"
@@ -400,25 +223,8 @@ else
 fi
 # Keep introspection enabled (fork's default): tests/meson.build depends on it to generate driver tests,
 # disabling it may trigger issues during configuration. GIR generation issues are fixed by line ending normalization.
-GIR_OPT="-Dintrospection=true"
-
 cd "$SRC"
-# Note: fork's meson_options.txt has no installed-tests option, cannot pass
-# -Dinstalled-tests=false, otherwise meson setup reports unknown option.
-if [ -d build ]; then
-  meson setup build --reconfigure \
-    --prefix=/usr --libdir="$LIBDIR" \
-    -Ddrivers=goodixgf -Ddoc=false \
-    -Dudev_rules=enabled -Dudev_hwdb=enabled "$GIR_OPT"
-else
-  meson setup build \
-    --prefix=/usr --libdir="$LIBDIR" \
-    -Ddrivers=goodixgf -Ddoc=false \
-    -Dudev_rules=enabled -Dudev_hwdb=enabled "$GIR_OPT"
-fi
-ninja -C build
-sudo ninja -C build install
-sudo ldconfig
+goodix_build_install
 
 # ---------------- 5. udev + fprintd ----------------
 echo "==> [5/5] Installing udev rules + restarting fprintd"
